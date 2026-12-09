@@ -184,9 +184,8 @@ function orgSessions(cache, orgId) {
   return out;
 }
 
-// sharedIds is every colleague session still shared. The feed also returns the caller's own
-// sessions shared to the org, and those ids are absent from sharedIds. Anything the feed
-// returned is kept. Other orgs in the same file are left alone.
+// The feed rows include the caller's own shares. sharedIds covers colleague shares and can be
+// truncated. Only keep sessions named by the current response.
 function applyFeed(prev, org, feed, { complete }) {
   const prevOrg = prev.orgs?.[org.id] || blankOrg(org.id, org.name);
   const sessions = {};
@@ -211,18 +210,12 @@ function applyFeed(prev, org, feed, { complete }) {
   if (!complete) {
     for (const id of listed) if (!shared.has(id)) ownSharedIds.push(id);
   }
-  const keep = new Set([...shared, ...ownSharedIds, ...listed]);
-  // sharedIds is cut to the newest 500 when the org has more: older sessions are then missing from it
-  // without being unshared, so nothing is purged
-  if (!feed.sharedIdsTruncated) {
-    for (const id of Object.keys(sessions)) {
-      if (!keep.has(id)) delete sessions[id];
-    }
+  const keep = new Set([...shared, ...listed]);
+  for (const id of Object.keys(sessions)) {
+    if (!keep.has(id)) delete sessions[id];
   }
-  // sharedIds is the full colleague list. A session shared after the last
-  // refresh can have an older lastTurnAt, so `since` leaves it out of
-  // `sessions`. Pull it anyway. A row that already failed to load its turns
-  // is fetched again.
+  // A newly shared session can have a lastTurnAt before `since`, leaving it
+  // out of the feed rows. Load it by ID. Retry rows missing their turns.
   for (const id of shared) {
     if (!sessions[id]) sessions[id] = { session: { id }, turns: null };
   }
@@ -265,7 +258,6 @@ async function pullFeed(client, orgId, since, token) {
   const sessions = [];
   let cursor = null;
   let sharedIds = [];
-  let sharedIdsTruncated = false;
   let serverTime = null;
   const seen = new Set();
   do {
@@ -275,7 +267,6 @@ async function pullFeed(client, orgId, since, token) {
     }
     sessions.push(...page.sessions);
     sharedIds = page.sharedIds;
-    if (page?.sharedIdsTruncated === true) sharedIdsTruncated = true;
     if (typeof page?.serverTime === 'string') serverTime = page.serverTime;
     const next = typeof page?.nextCursor === 'string' && page.nextCursor ? page.nextCursor : null;
     if (!next || seen.has(next) || seen.size >= 100) {
@@ -285,7 +276,7 @@ async function pullFeed(client, orgId, since, token) {
       cursor = next;
     }
   } while (cursor);
-  return { sessions, sharedIds, sharedIdsTruncated, serverTime };
+  return { sessions, sharedIds, serverTime };
 }
 
 async function loadTurns(client, sid, token) {
