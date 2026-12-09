@@ -50,7 +50,7 @@ async function cloud() {
       if (url.pathname === '/cli/device/token') return ok({ status: 'approved', token: 'spk_e2e', user: { id: 'u1', name: 'Ada' } });
       if (url.pathname === '/cli/orgs') return ok({ orgs: [{ org: { id: 'o1', name: 'Acme' }, membership: { status: 'active' } }] });
       if (url.pathname === '/memory/projects/autoshare') return ok({ rules: [] });
-      if (url.pathname === '/memory/orgs/o1/feed') return ok({ sessions: [], nextCursor: null });
+      if (url.pathname === '/memory/orgs/o1/feed') return ok({ sessions: [], sharedIds: [], sharedIdsTruncated: false, serverTime: new Date().toISOString(), nextCursor: null });
       if (url.pathname === '/memory/sessions' && req.method === 'GET') {
         return ok({ sessions: [...state.sessions.values()].map((s) => ({ clientId: s.id, title: s.title, project: s.project, turnCount: s.turns, sharedWith: [...s.shares] })), nextCursor: null });
       }

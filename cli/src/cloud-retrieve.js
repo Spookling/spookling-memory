@@ -1,5 +1,5 @@
 // Cloud memory for the hooks and the MCP tool: one retrieval from the Spookling API inside a hard time budget.
-// A thin client. The engine runs in the cloud; this only asks, caches a repeat for a minute and remembers which items a session saw.
+// The client caches private responses for a minute and remembers which items a session saw.
 // Every failure (offline, timeout, 401, an engine that is down or degraded) answers null so the caller falls back. Never throws,
 // never logs the question, never blocks the agent for longer than the budget.
 import { createHash } from 'node:crypto';
@@ -180,26 +180,32 @@ export async function cloudRetrieve({
   try {
     if (typeof question !== 'string' || !question.trim()) return null;
     if (mode === 'prompt' && !informative(question)) return null;
-    if (!cloudMode({ cwd, home, env })) return null;
+    if (installedMode({ cwd, home, env }) !== 'cloud') return null;
+    const { token, apiUrl, defaultOrgId } = readCredentials({ env, home });
+    if (!token) return null;
     const budget = budgetMs ?? budgetFrom(env, mode === 'ask' ? ASK_BUDGET_MS : DEFAULT_BUDGET_MS);
     const started = Date.now();
     return await withBudget((async () => {
       const id = await identify(cwd, { home, env });
-      const key = `${mode}|${id.projectKey}|${sessionId ?? ""}|${hashOf(question)}`; // per session: its answer was cut by what that session had seen
+      const scope = createHash('sha256').update(JSON.stringify([token, apiUrl, env.SPOOKLING_API_URL, defaultOrgId])).digest('hex');
+      const key = `private|${scope}|${mode}|${id.projectKey}|${sessionId ?? ''}|${hashOf(question)}`;
       const hit = cacheGet(home, key, now());
       if (hit) return { ...withoutRules({ context: '', items: [], ...hit }), cached: true };
       const client = cloud ?? createCloud({ env, home, ...(fetchImpl && { fetchImpl }) });
       const left = Math.max(50, budget - (Date.now() - started));
       const seen = (sessionId ? shownIds(home, sessionId) : []).filter((i) => i.length <= SEND_ID_CHARS);
       const sent = trimIds(seen, SEND_IDS_MAX);
-      const body = { mode, question, ...(id.projectKey && { projectKey: id.projectKey }), ...(id.repoUrl && { repoUrl: id.repoUrl }),
+      const body = { mode, question, ...(defaultOrgId && { orgId: defaultOrgId }), ...(id.projectKey && { projectKey: id.projectKey }), ...(id.repoUrl && { repoUrl: id.repoUrl }),
         ...(id.project && { project: id.project }), ...(sessionId && { sessionId }), ...(sent.length && { shownIds: sent }), clientTs: new Date(now()).toISOString() };
       const data = await client.retrieve({ body, timeoutMs: left });
       if (data && data.status !== 'ok' && data.status !== 'empty') return rulesOnly(data, sessionId, home, now); // the API's own rules fallback
       if (!data) return null;
       const out = { context: typeof data.context === 'string' ? data.context : '', items: Array.isArray(data.items) ? data.items : [],
         tier: data.tier ?? null, status: data.status, spaces: Array.isArray(data.spaces) ? data.spaces : [], ...(data.paused && { paused: true }), cached: false };
-      cachePut(home, key, withoutRules(out), now());
+      // Team access can change between prompts. Cache only answers sourced entirely from private spaces.
+      if (out.spaces.length && out.spaces.every((space) => space?.kind === 'user')) {
+        cachePut(home, key, withoutRules(out), now());
+      }
       if (sessionId && out.items.length) {
         updateShown(home, sessionId, now(), (cur) => ({ ids: trimIds([...(cur.ids ?? []), ...ids(out.items)], SHOWN_IDS_MAX) }));
       }
@@ -217,7 +223,9 @@ export async function cloudRetrieve({
  */
 export async function cloudBrief({ cwd, sessionId, home = homedir(), env = process.env, budgetMs, now = Date.now, cloud, fetchImpl } = {}) {
   try {
-    if (!cloudMode({ cwd, home, env })) return null;
+    if (installedMode({ cwd, home, env }) !== 'cloud') return null;
+    const { token, defaultOrgId } = readCredentials({ env, home });
+    if (!token) return null;
     if (sessionId && readJson(shownPath(home)).sessions?.[sessionId]?.briefed) return null;
     const budget = budgetMs ?? budgetFrom(env, DEFAULT_BUDGET_MS);
     const started = Date.now();
@@ -225,7 +233,7 @@ export async function cloudBrief({ cwd, sessionId, home = homedir(), env = proce
     const projectKey = id?.projectKey;
     if (!projectKey) return null;
     const client = cloud ?? createCloud({ env, home, ...(fetchImpl && { fetchImpl }) });
-    const data = await withBudget(client.projectContext({ projectKey, timeoutMs: Math.max(50, budget - (Date.now() - started)) }),
+    const data = await withBudget(client.projectContext({ projectKey, ...(defaultOrgId && { orgId: defaultOrgId }), timeoutMs: Math.max(50, budget - (Date.now() - started)) }),
       Math.max(50, budget - (Date.now() - started)));
     if (!data || typeof data !== 'object') return null;
     const brief = data.status === 'ok' && typeof data.brief === 'string' ? data.brief.trim() : '';
