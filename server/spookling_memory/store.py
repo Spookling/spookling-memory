@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
+from . import agents
 from . import reset as R
 from .reset import now
 from .core import SpooklingMemory, models, vectors
@@ -297,7 +298,7 @@ class Store:
                    and not any(r == turns[k]["role"] and covers(t, turns[k]["content"]) for r, t in texts)] + new
         return [k for k in new if turns[k]["content"].strip()]
 
-    def ingest(self, session_id: str, turns: list[dict], ts: str | None = None, agent: str = "user",
+    def ingest(self, session_id: str, turns: list[dict], ts: str | None = None, agent: str = agents.USER,
                tail: bool = False, patient: bool = False, split: bool = False, recover: bool = False) -> int:
         """Returns how many turns were new. tail: turns is the whole conversation so far; patient: no wait limit.
         split: the turns are entries (hooks.turns: each assistant reply its own); a log made before that is continued by content."""

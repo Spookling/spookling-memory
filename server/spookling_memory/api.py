@@ -14,17 +14,18 @@ from pydantic_core import PydanticSerializationError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import hooks
+from . import address, agents, hooks
+from .signing import Stamps
 from .portability import read_archive
 from .store import Busy, Store
 
-HOST, PORT = "127.0.0.1", 7447
+HOST, PORT = address.HOST, address.PORT
 POST_TYPES = ("application/json", "application/octet-stream")
 WAIT = 10  # seconds before a 503: under the hooks' 15 s, so they hear back
 
 
 class TurnIn(BaseModel):
-    role: Literal["user", "assistant"]
+    role: Literal[agents.ROLES]
     content: str
 
 
@@ -32,7 +33,7 @@ class SessionIn(BaseModel):
     id: str
     ts: str | None = None
     turns: list[TurnIn]
-    agent: str = "user"
+    agent: str = agents.USER
     tail: bool = False  # turns is the whole conversation so far
 
 
@@ -55,7 +56,12 @@ class NoteIn(BaseModel):
     note: str = ""
 
 
-def create_app(store: Store) -> FastAPI:
+def create_app(store: Store, secret: str | None = None, require_signed: bool = False, watch=None,
+               model_ingest: bool = False) -> FastAPI:
+    """`model_ingest` (serve --model-ingest): turns written by the memory_ingest MCP tool are taken. Off, they are
+    refused here too, whatever the MCP process believes."""
+    if require_signed and not secret:
+        raise ValueError("require_signed needs the server's secret: there is nothing to check a stamp against")
     app = FastAPI(title="Spookling Memory", version="0.2.9")
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=[HOST, "localhost"])
 
@@ -78,6 +84,8 @@ def create_app(store: Store) -> FastAPI:
 
     @app.post("/v1/ingest")
     def ingest(s: SessionIn) -> dict:
+        if s.agent == agents.MCP and not model_ingest:
+            raise HTTPException(403, "this server takes no turns written by the model: it was started without --model-ingest")
         # masked only: a turn written over MCP is otherwise stored as sent, so no limit, which would drop the end of a long one
         turns = [t.model_dump() | {"content": hooks.mask_secrets(t.content, limit=None)} for t in s.turns]
         out = {"logged": store.ingest(s.id, turns, s.ts, s.agent, s.tail)}
@@ -123,7 +131,8 @@ def create_app(store: Store) -> FastAPI:
 
     @app.get("/v1/stats")
     def stats() -> dict:
-        return store.stats()
+        return store.stats() | {"require_signed": require_signed, "model_ingest": model_ingest,
+                                "address_alerts": watch.report() if watch else []}
 
     said: set[str] = set()
 
@@ -150,8 +159,12 @@ def create_app(store: Store) -> FastAPI:
         except Exception as e:  # noqa: BLE001  # a hook never fails Claude Code: no recall this time
             hooks.LOG.warning("hook %s: answered with nothing (%s: %s)", event, type(e).__name__, e)
             body, pulse = {}, {}
+        alert = watch.tell() if watch is not None and event == "user-prompt-submit" else None
+        if alert:
+            pulse = {**pulse, "alert": alert}
         return JSONResponse(body, headers={hooks.PULSE: json.dumps(pulse, separators=(",", ":"))} if pulse else None)
 
+    app.add_middleware(Stamps, secret=secret, pulse_header=hooks.PULSE, required=require_signed)
     return app
 
 
@@ -163,21 +176,43 @@ def quietly(store, event: str, payload: dict) -> None:
         hooks.LOG.warning("hook %s: the turns were not logged this time (%s: %s)", event, type(e).__name__, e)
 
 
-def serve(folder: str, port: int = PORT, **adapter) -> None:
-    """Listens at once; the folder opens in the background, 503 until then."""
+def serve(folder: str, port: int = PORT, require_signed: bool = False, model_ingest: bool = False,
+          watch_s: float = address.PERIOD_S, **adapter) -> None:
+    """Listens at once; the folder opens in the background, 503 until then. `port`, or a free one when it is taken:
+    callers find the server through its address file, not by the port. `require_signed`: only requests that carry
+    this server's stamp are taken (see signing.py); off, any program on this machine may call. `model_ingest`: the
+    memory_ingest MCP tool is offered and its turns are taken; off, the model has no write tool. `watch_s`: how often
+    the server looks at its own address file (address.Watch)."""
     import uvicorn
 
-    store = Store(folder, background=True, wait=WAIT, **adapter)
-    app = create_app(store)
+    store = Store(folder, background=True, wait=WAIT, **adapter)  # the folder's lock first: one address file per folder
+    try:
+        sock = address.bind(HOST, port)
+    except OSError:
+        store.close()
+        raise
+    listening = sock.getsockname()[1]
+    if listening != port:
+        hooks.LOG.warning("port %d is held by another program: listening on %d instead", port, listening)
+    before = address.load(address.path(folder))
+    here = address.write(folder, listening, model_ingest)
+    watch, stop = address.Watch(folder, here, before, hooks.LOG), threading.Event()
+    app = create_app(store, here["secret"], require_signed, watch, model_ingest)
 
     @asynccontextmanager
     async def lifespan(_):
         yield
         # here too: uvicorn re-raises SIGINT or SIGTERM after shutdown, which ends the process before a finally runs
+        stop.set()
+        watch.close()  # removes the file, and no later look brings it back
         store.close()
 
     app.router.lifespan_context = lifespan
-    server = uvicorn.Server(uvicorn.Config(app, host=HOST, port=port))
+    server = uvicorn.Server(uvicorn.Config(app, host=HOST, port=listening))
+    if require_signed:  # after uvicorn set up logging: an info line before that is dropped
+        hooks.LOG.info("stamped requests only (--require-signed): a request without this server's stamp gets 401")
+    if model_ingest:
+        hooks.LOG.info("the model may write turns (--model-ingest): the memory_ingest MCP tool is offered")
 
     def opened():
         store.ready.wait()
@@ -186,9 +221,12 @@ def serve(folder: str, port: int = PORT, **adapter) -> None:
             server.should_exit = True
 
     threading.Thread(target=opened, daemon=True).start()
+    threading.Thread(target=watch.run, args=(stop, watch_s), daemon=True).start()
     try:
-        server.run()
+        server.run(sockets=[sock])
     finally:
+        stop.set()
+        watch.close()
         store.close()  # covers a failed start
     if store.failed is not None:
         raise store.failed

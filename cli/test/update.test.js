@@ -2,16 +2,15 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { tmpHome } from './helpers.mjs';
+import { memoryServer, tmpHome } from './helpers.mjs';
 import { compareVersions, cachedNotice, isSemver, latestVersion, updateAvailable } from '../src/registry.js';
 import { update } from '../src/update.js';
 import { main } from '../src/main.js';
 import { whoami } from '../src/account.js';
-import { TAGGERS, VERSION, detectInstall, serverVersion, status, stopOldServers } from '../src/wizard.js';
+import { SWITCHES, TAGGERS, VERSION, detectInstall, portListener, serveArgs, serverVersion, status, stopOldServers, switchChoice } from '../src/wizard.js';
 import {
   addHooks, addMcp, addStatusLine, claudeDesktopConfigPath, codexHandlers, codexHooksPath, hookHandlers, mcpEntry, mcpPath, settingsPath,
 } from '../src/hooks.js';
@@ -311,7 +310,7 @@ function wireClaude(home, project, scope, { ghost = true, version = '0.1.3' } = 
     if (ghost) s = addStatusLine(s, dir);
     const where = scope === 'user' ? home : project;
     put(settingsPath(where, scope), JSON.stringify(s, null, 2));
-    put(mcpPath(where, scope), JSON.stringify(addMcp({}, mcpEntry(join(home, '.spookling-memory', version, 'server'), 'http://127.0.0.1:7447')), null, 2));
+    put(mcpPath(where, scope), JSON.stringify(addMcp({}, mcpEntry(join(home, '.spookling-memory', version, 'server'), join(where, '.memory'))), null, 2));
   });
 }
 function wireCodex(home, project, scope, version = '0.1.3') {
@@ -356,6 +355,61 @@ test('detect: the running server\'s tagger and install.json win over guesses', a
   assert.deepEqual(d.elsewhere, [join(home, 'elsewhere')], 'known project installs are named, not touched');
 });
 
+// ---- the server's switches (--require-signed, --model-ingest) are choices the wizard keeps: a restart by init or update must not drop one
+
+test('the wizard knows the two switches serve takes, by the names the server uses', () => {
+  assert.deepEqual(SWITCHES.map((w) => [w.flag, w.opt, w.stat]), [['--require-signed', 'requireSigned', 'require_signed'], ['--model-ingest', 'modelIngest', 'model_ingest']]);
+});
+
+test('the server is started with every choice the wizard keeps, its switches included', () => {
+  const base = ['run', '--project', 'S', 'spookling-memory', 'serve', '--folder', '.memory', '--port', '7447'];
+  assert.deepEqual(serveArgs({}, 'S', 7447), base);
+  assert.deepEqual(serveArgs({ model: 'm', decider: 'd', signed: true }, 'S', 7447), [...base, '--model', 'm', '--decider', 'd', '--require-signed']);
+  assert.deepEqual(serveArgs({ signed: false, ingest: false }, 'S', 7447), base);
+  assert.deepEqual(serveArgs({ ingest: true }, 'S', 7447), [...base, '--model-ingest']);
+  assert.deepEqual(serveArgs({ signed: true, ingest: true }, 'S', 7447), [...base, '--require-signed', '--model-ingest']);
+});
+
+test('a switch: init\'s flag decides; without one it stays on once recorded or running, and is never forgotten', () => {
+  assert.equal(switchChoice({}), false, 'never chosen: off, as before');
+  assert.equal(switchChoice({ asked: true }), true);
+  assert.equal(switchChoice({ saved: true }), true, 'the last init recorded it: a plain init keeps it');
+  assert.equal(switchChoice({ live: true }), true, 'a server started by hand with the flag: taken over');
+  assert.equal(switchChoice({ saved: true, live: false }), true, 'the record wins over a server running without it');
+  assert.equal(switchChoice({ asked: false, saved: true, live: true }), false, 'only the --no- flag turns it off');
+  assert.equal(switchChoice({ asked: true, saved: false, live: false }), true);
+});
+
+test('init takes each switch as a flag: on, off with --no-, absent when neither is given, and never both', async () => {
+  const got = [], err = process.stderr.write;
+  const deps = { home: '/h', cwd: '/c', exit: () => {}, init: async (o) => { got.push(Object.fromEntries(SWITCHES.filter((w) => w.opt in o).map((w) => [w.opt, o[w.opt]]))); return 0; } };
+  const init = (...flags) => main(['node', 's', 'init', '--no-anim', ...flags], deps);
+  process.stderr.write = () => true;
+  try {
+    await init();
+    await init('--model-ingest');
+    await init('--no-model-ingest', '--require-signed');
+    assert.equal(await init('--model-ingest', '--no-model-ingest'), 2);
+    assert.equal(await init('--require-signed', '--no-require-signed'), 2);
+  } finally { process.stderr.write = err; }
+  assert.deepEqual(got, [{}, { modelIngest: true }, { requireSigned: true, modelIngest: false }]);
+});
+
+for (const w of SWITCHES) {
+  test(`detect: update repeats ${w.flag} from install.json, or from the answering server`, async () => {
+    const home = tmp(), project = tmp();
+    wireClaude(home, project, 'user', { ghost: true });
+    const kept = async (d) => (await atHome(home, () => detectInstall(d))).targets[0][w.opt];
+    assert.equal(await kept({ project, home, probe: noServer }), false);
+    assert.equal(await kept({ project, home, probe: async () => ({ [w.stat]: true }) }), true, 'started by hand with the flag');
+    mkdirSync(join(home, '.spookling'), { recursive: true });
+    writeFileSync(join(home, '.spookling', 'install.json'), JSON.stringify({ installs: [
+      { harness: 'claude', scope: 'user', project: null, ghost: true, tagger: 0, start: true, [w.opt]: true }] }));
+    assert.equal(await kept({ project, home, probe: noServer }), true);
+    assert.equal(await kept({ project, home, probe: async () => ({ [w.stat]: false }) }), true, 'a server running without it does not clear the record');
+  });
+}
+
 // ---- init --update end to end, with fakes on PATH and a temp HOME
 
 const fakeBin = (dir) => {
@@ -375,24 +429,24 @@ if (a[0] === 'mcp' && a[1] === 'remove') { const f = path.join(process.env.HOME,
 `);
 };
 
-async function runUpdate({ wire, install, files = {} }) {
+async function runUpdate({ wire, install, files = {}, stats = {} }) {
   const home = tmp('spk-e2e-'), project = tmp('spk-proj-');
   fakeBin(join(home, 'bin'));
   wire(home, project);
   if (install) { mkdirSync(join(home, '.spookling'), { recursive: true }); writeFileSync(join(home, '.spookling', 'install.json'), JSON.stringify({ installs: install(home, project) })); }
-  const server = http.createServer((req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ n_events: 0, tagger: { model: TAGGERS[0].model, via: 'openrouter' } })); });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  // the local memory server as the wizard finds it: an address file in this home, stamped replies
+  const server = await memoryServer({ home, folder: join(project, '.memory'), reply: () => ({ body: { n_events: 0, tagger: { model: TAGGERS[0].model, via: 'openrouter' }, ...stats } }) });
   try {
     const r = await new Promise((resolve) => {
       const child = spawnSyncAsync(process.execPath, [BIN, 'init', '--update'], {
         cwd: project, input: '', encoding: 'utf8', timeout: 120000,
         env: { PATH: `${join(home, 'bin')}:${process.env.PATH}`, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, '.config'), NO_COLOR: '1',
-          SPOOKLING_INIT_PORT: String(server.address().port), OPENROUTER_API_KEY: 'sk-or-test', SPOOKLING_NO_UPDATE_CHECK: '1' },
+          SPOOKLING_INIT_PORT: String(server.port), OPENROUTER_API_KEY: 'sk-or-test', SPOOKLING_NO_UPDATE_CHECK: '1' },
       });
       resolve(child);
     });
     return { ...r, home, project };
-  } finally { server.close(); }
+  } finally { await server.close(); }
 }
 // the server above lives in this process, so the child must not block it
 function spawnSyncAsync(cmd, args, o) {
@@ -451,9 +505,110 @@ test('init --update: saved choices beat detection (ghost off in install.json, gh
   assert.deepEqual(JSON.parse(readFileSync(join(r.home, '.spookling', 'install.json'), 'utf8')).installs[0].ghost, false);
 });
 
+test('the words init and status use for the switches', () => {
+  const [signed, ingest] = SWITCHES;
+  assert.deepEqual([signed.short, ...signed.does, ...signed.stops], ['stamped requests only', 'takes stamped requests only', 'also takes requests without a stamp',
+    'the running server does not require stamps yet', 'the running server still requires stamps']);
+  assert.match(ingest.short, /model may write turns/);
+  assert.match(ingest.does[0], /memory_ingest/);
+  assert.match(ingest.heed, /before each write.*Read the lines.*your own words/); // the one switch that widens what the model can do
+  assert.equal(signed.heed, undefined);
+});
+
+for (const w of SWITCHES) {
+  test(`init --update keeps ${w.flag}, takes it over from a running server, and says when the running one lacks it`, skipWin, async () => {
+    const wire = (home, project) => wireClaude(home, project, 'user', { ghost: true });
+    const record = (on) => () => [{ harness: 'claude', scope: 'user', project: null, ghost: true, tagger: 0, start: true, ...(on && { [w.opt]: true }) }];
+    const savedOf = (r) => JSON.parse(readFileSync(join(r.home, '.spookling', 'install.json'), 'utf8')).installs[0][w.opt];
+    const said = (text) => new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+
+    const kept = await runUpdate({ wire, install: record(true), stats: { [w.stat]: true } });
+    assert.equal(kept.status, 0, kept.stdout + kept.stderr);
+    assert.match(kept.stdout, said(w.short));
+    if (w.heed) assert.match(kept.stdout, said(w.heed));
+    assert.equal(savedOf(kept), true);
+
+    const taken = await runUpdate({ wire, install: record(false), stats: { [w.stat]: true } }); // started by hand with the flag
+    assert.equal(taken.status, 0, taken.stdout + taken.stderr);
+    assert.equal(savedOf(taken), true);
+
+    const lacking = await runUpdate({ wire, install: record(true) }); // recorded on, but the running server was started without it
+    assert.equal(lacking.status, 1, lacking.stdout + lacking.stderr);
+    assert.match(lacking.stdout, said(w.does[1]));
+    assert.match(lacking.stdout, said(w.stops[0]));
+    assert.equal(savedOf(lacking), true, 'the record is not cleared by a run that found a problem');
+
+    const plain = await runUpdate({ wire, install: record(false) });
+    assert.equal(plain.status, 0, plain.stdout + plain.stderr);
+    assert.doesNotMatch(plain.stdout, said(w.short));
+    if (w.heed) assert.doesNotMatch(plain.stdout, said(w.heed));
+    assert.equal(savedOf(plain), false);
+  });
+}
+
 test('init --update with nothing wired says so and changes nothing', skipWin, async () => {
   const r = await runUpdate({ wire: () => {} });
   assert.equal(r.status, 1);
   assert.match(r.stdout, /No Spookling wiring found/);
   assert.equal(existsSync(join(r.home, '.spookling', 'install.json')), false);
+});
+
+// ---- a plain init beside a server from before address files: it cannot be found, so init asks to replace it
+
+test('a plain init asks before it stops an older server; a yes replaces it where it ran, a no stops nothing and says what to do', async () => {
+  const home = tmp();
+  const project = join(home, 'work');
+  mkdirSync(join(project, '.memory'), { recursive: true });
+  const old = `uv run --project ${home}/.spookling-memory/0.2.0/server spookling-memory serve --folder .memory --port 7447`;
+  const run = async ({ answer, command = old }) => {
+    writeFileSync(join(project, '.memory', 'server.pid'), `${process.pid}\n`);
+    const stopped = [], asked = [];
+    const ctx = { project, home, problems: [], skipped: [], written: [], say: async () => {} }; // no ctx.auto: a plain init
+    await stopOldServers(ctx, {
+      ps: () => command, stop: (pid) => { stopped.push(pid); return true; }, alive: () => false, pause: async () => {}, listener: () => null,
+      ask: async (q) => { asked.push(q); return answer; },
+    });
+    return { stopped, asked, ctx };
+  };
+  let r = await run({ answer: true });
+  assert.equal(r.asked.length, 1);
+  assert.match(r.asked[0], new RegExp(`start ${VERSION.replace(/\./g, '\\.')} in its place`));
+  assert.deepEqual(r.stopped, [process.pid]);
+  assert.deepEqual([r.ctx.serverHome, r.ctx.replacing, r.ctx.problems.length], [project, true, 0]);
+  assert.equal(existsSync(join(project, '.memory', 'server.pid')), false);
+  r = await run({ answer: false });
+  assert.deepEqual(r.stopped, [], 'a no stops nothing');
+  assert.equal(r.ctx.replacing, undefined);
+  assert.match(r.ctx.problems[0], /from 0\.2\.0 \(pid \d+\) is still running .* stop it, then run init again/);
+  assert.equal(existsSync(join(project, '.memory', 'server.pid')), true);
+  r = await run({ answer: true, command: '/usr/bin/python3 -m http.server 7447' });
+  assert.deepEqual([r.asked, r.stopped, r.ctx.problems], [[], [], []], 'not ours: not asked about, left alone');
+  r = await run({ answer: true, command: old.replace('0.2.0', VERSION) });
+  assert.deepEqual([r.asked, r.stopped], [[], []], 'the current version is left running');
+});
+
+test('a plain init that finds an older server by the usual port but cannot read its folder says which pid to stop', async () => {
+  const home = tmp();
+  const project = join(home, 'work');
+  mkdirSync(project, { recursive: true });
+  const old = `${home}/.spookling-memory/0.2.0/server/.venv/bin/python3 ${home}/.spookling-memory/0.2.0/server/.venv/bin/spookling-memory serve --folder .memory`;
+  const stopped = [];
+  const ctx = { project, home, problems: [], skipped: [], written: [], say: async () => {} };
+  await stopOldServers(ctx, { ps: () => old, cwd: () => null, listener: () => 4242, alive: () => true, stop: (pid) => { stopped.push(pid); return true; }, ask: async () => true });
+  assert.deepEqual(stopped, [], 'without its folder, a restart would open the wrong memory: not stopped');
+  assert.deepEqual(ctx.problems, ['stop pid 4242, then run init again']);
+});
+
+test('the pid listening on a port: lsof on macOS and Linux, PowerShell on Windows', () => {
+  const calls = [];
+  const run = (out, status = 0) => (cmd, args) => { calls.push([cmd, ...args]); return { status, stdout: out }; };
+  assert.equal(portListener(7447, run('4242\n'), false), 4242);
+  assert.equal(calls[0][0], 'lsof');
+  assert.equal(portListener(7447, run('4242\r\n'), true), 4242);
+  assert.equal(calls[1][0], 'powershell');
+  assert.match(calls[1].at(-1), /Get-NetTCPConnection -LocalAddress 127\.0\.0\.1 -LocalPort 7447 -State Listen/);
+  assert.equal(portListener('7447; rm -rf ~', run(''), true), null, 'a port that is not a number never reaches the command line');
+  assert.match(calls[2].at(-1), /-LocalPort NaN /);
+  assert.equal(portListener(7447, run('', 0), true), null, 'nobody listens');
+  assert.equal(portListener(7447, run('4242\n', 1), false), null);
 });

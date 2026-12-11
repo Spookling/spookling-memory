@@ -9,10 +9,12 @@ The memory algorithm and its local server. `spookling_memory/core/` is the algor
 ```bash
 cd server
 uv sync
-uv run spookling-memory serve --folder .memory          # http://127.0.0.1:7447, 127.0.0.1 only
+uv run spookling-memory serve --folder .memory          # 127.0.0.1 only; port 7447, or a free one when it is taken
 uv run spookling-memory serve --folder .memory --port 8800 --model anthropic/claude-haiku-4.5
 uv run spookling-memory serve --folder .memory --model codex       # tag through your Codex subscription
-uv run spookling-memory mcp                             # stdio MCP; talks to serve at SPOOKLING_MEMORY_URL
+uv run spookling-memory serve --folder .memory --require-signed    # answer only requests that carry this server's stamp
+uv run spookling-memory serve --folder .memory --model-ingest      # offer the memory_ingest MCP tool: the model may write turns, each call after the user's yes
+uv run spookling-memory mcp                             # stdio MCP; finds serve through its address file
 uv run spookling-memory export --folder .memory memory.spookling   # server stopped
 uv run spookling-memory import --folder .memory memory.spookling   # into an empty folder
 uv run pytest                                           # offline: stub triage, no model calls (the server and core/)
@@ -32,7 +34,8 @@ not cached, and it runs under your own plan's limits and terms. The server remov
 from its environment (so the bill stays on the plan), sets `SPOOKLING_TAGGING=1` (the hooks exit at once under it), and
 kills its process tree after 90 s. Flags and sources: `../docs/subscription-taggers.md`. Without a key, or with the CLI
 missing, failing or timing out, a call that needs the model answers 503 with the reason and the server keeps running. One process owns a folder (an OS lock on `lock`: `fcntl.flock` on macOS and Linux,
-`msvcrt.locking` on Windows, released if the process dies); run `serve` once and point the hooks and MCP at it.
+`msvcrt.locking` on Windows, released if the process dies); run `serve` once, and the hooks and the MCP server find it
+through its address file ([Finding the server](#finding-the-server-and-stamps)).
 `serve` listens at once and opens the folder in the background (6 s for 3,201 turns and 1,152 judgements). A call
 waits up to 10 s for the open, or for a rebuild that holds the store, then answers 503 with `Retry-After: 5`; a
 failed open stops the server with the reason in its log. Model replies (tagger, slow path, Jev) are cached in
@@ -60,18 +63,71 @@ run on macOS.
   into `TIKTOKEN_CACHE_DIR`, or `data-gym-cache` under the system temp dir (`%TEMP%` on Windows) when unset. On a
   machine without network, copy that cache over first, or set `TIKTOKEN_CACHE_DIR` to a folder that has it.
 
+## Finding the server, and stamps
+
+No caller assumes a port. `serve` binds `--port` (7447), or a free port when another program holds it, and then writes
+its address file. The file is the only way to the server: `SPOOKLING_MEMORY_URL`, which older versions read, is not
+read any more.
+
+**The address file** is `~/.spookling/servers/<id>.json`, `<id>` being the first 32 hex characters of the SHA-256 of
+the memory folder's real path:
+
+```json
+{"v": 1, "port": 7447, "pid": 4242, "secret": "<64 hex>", "started": 1796000000.0, "folder": "/home/you/proj/.memory", "model_ingest": false, "seen": 1796000060.0}
+```
+
+It is written whole (a temp file, then a rename), mode `0600` in a `0700` folder, with a new secret at every start, and
+removed on a clean stop. A stop that reaches the server in its first moments, before it serves, is a kill like any
+other: the file stays, names a process that is gone, and callers ignore it. It is not in `.memory/`: a project folder
+is often writable by other accounts and is synced or committed. `address.py` writes and reads it; `hooks/local.cjs`
+and `hooks/local.sh` read it.
+
+**Which file a caller believes.** One that is whole, that only this user can write (checked on macOS and Linux), whose
+pid is running, and that was written or confirmed (`seen`) since the last boot. With no such file a caller sends
+nothing. A caller takes the server of its own memory folder first, else the user's only running server, else, with
+several, the one on 7447.
+
+**Stamps** are HMAC-SHA256 with the secret, over these parts joined by newlines:
+
+| | parts | headers |
+|---|---|---|
+| request | `spookling-request-v1`, METHOD, path with query, nonce, time (whole seconds), SHA-256 of the body | `x-spookling-nonce`, `x-spookling-time`, `x-spookling-proof` |
+| reply | `spookling-reply-v1`, the request's nonce, status, the `x-spookling-pulse` header (empty when absent), SHA-256 of the body | `x-spookling-proof` |
+
+The nonce is 32 hex characters, new for every request. Every reply to a request that carries one is stamped, errors,
+401 and 503 included. A caller prints or uses a reply only when its
+stamp is right. A request with a wrong stamp is refused with 401 whether or not `--require-signed` is on. There are three
+implementations (`signing.py`, `hooks/local.cjs`, `hooks/local.sh`); `cli/test/fixtures/stamp-vectors.json` holds them
+to the same answers.
+
+**`--require-signed`** (off by default). On: a request without a stamp gets 401 before its body is read; a stamped
+request gets 401 when its time is not whole seconds within 300 s of this server's clock, or when its nonce was used
+before (nonces are kept for twice that window). Off: time and nonce are not checked, so a clock that is off (WSL beside
+Windows) does not switch memory off, and any local program can call the server without a stamp, as before.
+
+**The server watches its own file.** Every 60 s it reads the file. If it is gone, unreadable or not what this server
+wrote, the server puts its own back and records a finding: a warning in `server.log`, `address_alerts` in `/v1/stats`
+(the last 5), and once, on the next `user-prompt-submit` hook, an `alert` field in the `x-spookling-pulse` header, which
+the `.js` hook and the Codex hook show to the user (never to the model). A file found at start that names another
+running program is reported the same way. No finding holds the secret. Each look also writes `seen`. This detects a
+change; it does not prevent one.
+
+**By hand.** `spookling api <METHOD> <path> [<json> | -] [-o <file>]` finds the server and stamps the request, as the
+hooks do: `spookling api GET /v1/stats`. `curl` still works against a server without `--require-signed`, on the port the
+address file names.
+
 ## Endpoints
 
 | method and path | body | answer |
 |---|---|---|
-| `POST /v1/ingest` | `{id, ts?, turns: [{role, content}], agent?, tail?}` | `{logged}`: new turns. `tail: true` means `turns` is the whole conversation so far; only the unlogged end is logged, as `<id>#<n>` stamped now |
+| `POST /v1/ingest` | `{id, ts?, turns: [{role, content}], agent?, tail?}` | `{logged}`: new turns. `tail: true` means `turns` is the whole conversation so far; only the unlogged end is logged, as `<id>#<n>` stamped now. `agent` says who wrote the lines (default `user`); `agent: "mcp"`, which the `memory_ingest` tool sends, is 403 unless the server runs with `--model-ingest` |
 | `POST /v1/retrieve` | `{question, ts?}` | `{context, digest, strong}` |
 | `POST /v1/compact` | `{session_id}` | `{block, kept}`: the `<invariant>` survivor block, and how many items were kept |
 | `POST /v1/reset` | `{note?}` | the reset ruling |
 | `POST /v1/reset/undo` | `{}` | the undo ruling |
 | `GET /v1/export` | | the archive (`application/gzip`) |
 | `POST /v1/import` | the archive, `application/octet-stream` | `{events, judgements}`; the memory must be empty |
-| `GET /v1/stats` | | store counts, `reset`, `before_reset`, `tagger` (`{model, via}`, via `openrouter`, `anthropic` or `codex`) |
+| `GET /v1/stats` | | store counts, `reset`, `before_reset`, `tagger` (`{model, via}`, via `openrouter`, `anthropic` or `codex`), `require_signed`, `model_ingest`, `address_alerts` (`[{at, what}]`, what the server found when it looked at its address file) |
 | `POST /v1/hook/{user-prompt-submit,pre-compact,stop}` | the host hook's stdin JSON (`harness: "codex"` for Codex) | what the hook prints |
 
 `ts` is ISO 8601, default now. A refused change (a reset that predates the log, an import into a memory that is not
@@ -79,8 +135,10 @@ empty, nothing to undo, a bad timestamp) is 409 with the reason; a store still o
 `Retry-After`. A hook body is read as sent: empty is `{}`, and only a body that is not one JSON object is 400 with the
 reason (logged once per kind). Every POST must be `application/json` (or
 `application/octet-stream` for import) and the Host must be 127.0.0.1 or localhost; with no CORS configured, a web page
-cannot drive the server. The MCP tools are `memory_retrieve`, `memory_ingest`, `memory_compact`, `memory_reset`
-(`undo: true` reverses), `memory_export`, `memory_import`, `memory_stats`, plus the team tools (`team_sessions`,
+cannot drive the server. A wrong stamp, or with `--require-signed` a missing, late or repeated one, is 401 with the
+reason. The MCP tools are `memory_retrieve`, `memory_compact`, `memory_reset`
+(`undo: true` reverses), `memory_export`, `memory_import`, `memory_stats`, `memory_ingest` only while the server runs
+with `--model-ingest` (below), plus the team tools (`team_sessions`,
 `team_session`, `team_orgs`, `memory_share`, `memory_share_status`, `memory_autoshare`, `memory_delete`) and the project
 rules tools, which call the node CLI (`cli/src/team-invoke.js`) so the login token never enters this process:
 `project_rules(org="")` lists the current folder's project rules (read-only). `project_rule_set(text, replaces_rule_id="", org="")`
@@ -91,10 +149,28 @@ the node bridge has no `rules-set` or `rules-remove`. The server instructions te
 runs the line or the command itself, never claims the user agreed, and raises a conflict with a rule before writing code.
 The rules themselves reach the model from the cloud engine (hooks, cloud mode only): at session start and on any prompt after a rule changed. This server holds none of them and keeps no copy.
 
+**`--model-ingest`** (off by default) decides whether the model may write turns. There are two checks, and both read
+the server's own setting, fixed when it starts:
+
+- **The tool.** The MCP process reads the server's address file each time tools are listed or called, and offers
+  `memory_ingest` only when the file says `model_ingest: true`. Otherwise the tool is not listed and a call to it is
+  an unknown tool. No server means no tool. A client that lists tools once keeps its list until a new session.
+- **The server.** `/v1/ingest` answers 403 to `agent: "mcp"` unless it was started with the flag, so an address file
+  edited to claim the switch gains nothing.
+
+With the switch on, each call asks the user in a dialog (MCP elicitation) that shows the session id, the date and every
+line whole, each as a quoted string so a line cannot pose as the next one or as the question. Only a ticked yes writes;
+the lines are logged with `agent: "mcp"`. A decline, a cancel or an unticked box writes nothing and tells the model not
+to ask again. A client that cannot show the dialog writes nothing and no command is handed over. One call holds at most
+20 turns and 4,000 characters in all (`mcp.py`, `INGEST_LINES`, `INGEST_CHARS`); more is refused, never cut. Secrets
+are masked on `/v1/ingest` as they are in turns from the hooks; code and long lines are kept, which the hooks drop or cut.
+
 ## Hooks
 
-`../hooks/*.js` (node, any OS) and `../hooks/*.sh` (bash and curl, macOS and Linux) pipe the hook's JSON to
-`/v1/hook/<event>` and always exit 0 (at once, sending nothing, when `SPOOKLING_TAGGING` is set), so a stopped server never blocks Claude; they give a connect 1 second. Stop logs
+`../hooks/*.js` (node, any OS) and `../hooks/*.sh` (bash, curl and one of `sha256sum`, `shasum` or `openssl`; macOS and
+Linux) find the server through its address file, send the hook's JSON to `/v1/hook/<event>` in one stamped request, and
+print the reply only when it carries the server's stamp ([Finding the server](#finding-the-server-and-stamps)). They
+always exit 0 (at once, sending nothing, when `SPOOKLING_TAGGING` is set), so a stopped server never blocks Claude; they give a connect 1 second. Stop logs
 the turns not yet logged (the server reads `transcript_path`, and adds `last_assistant_message` when the file has not
 caught up), PreCompact does the same and then keeps the session's rules, decisions, values, dates, paths and names,
 and UserPromptSubmit adds the recalled block as `additionalContext`, cut at 10,000 characters, Claude Code's cap. A
@@ -167,3 +243,17 @@ before and after.
   differ until the facts are used again.
 - If PreCompact runs during a turn, the assistant's partial reply is logged. The rest of that reply is not logged
   later.
+- The address file and the stamps keep out other programs that do not run as this user. A program that runs as this
+  user can read the secret; the server's watch on its file reports a change after the fact and prevents none.
+- A stamp does not hide a request. If a server is killed without removing its file, and both its pid and its port are
+  then taken by other programs while the machine stays on, hook payloads reach the program on that port until the
+  server starts again (its replies are rejected). A clean stop removes the file and a reboot makes it stale.
+- Without `--require-signed`, any local program can call every endpoint (export, reset, ingest) without a stamp.
+- `--model-ingest` guards the `memory_ingest` tool, not the endpoint: a caller of `/v1/ingest` that names no writer, or
+  another one, is taken as before. `agent` is a label a caller gives itself, and nothing that builds facts or rules
+  reads it.
+- With `--model-ingest`, the user's yes in the dialog is the only check. An approved line stays in the log, and one
+  marked `user` is treated as the user's own words. Text the model read elsewhere can still make it ask.
+- The `.sh` prompt hook prints the server's body as it is and does not show the `alert` from the pulse header.
+- On Windows, fast startup does not reset the uptime the "since the last boot" check reads, so after a shutdown with
+  fast startup only the pid check tells a left-behind file from a live one.

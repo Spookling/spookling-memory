@@ -42,15 +42,27 @@ export const wslShare = (dir) => {
   const m = /^\\\\wsl(?:\.localhost|\$)\\([^\\]+)((?:\\[^\\]+)*)\\?$/i.exec(dir);
   return m && { distro: m[1], path: m[2].replace(/\\/g, '/') || '/' };
 };
+// the WSL home as Windows reaches it: the share the clone was opened through (\\wsl.localhost\<distro>) + the home WSL reports
+export const wslHomeOnShare = (shareDir, home) => {
+  const w = wslShare(shareDir);
+  if (!w || typeof home !== 'string' || !/^\/[^\\\0\r\n]*$/.test(home)) return null;
+  const dir = shareDir.replace(/\\$/, ''), inside = w.path === '/' ? 0 : w.path.length;
+  return dir.slice(0, dir.length - inside) + home.replace(/\/+$/, '').replace(/\//g, '\\');
+};
 
+// The entry names no port and no URL: the tools find the running server through its address file, as the hooks do.
+// folder (optional) is the memory folder init set up: the tools use it where they are started outside any project
+// (the desktop app); inside a project, the project's own .memory comes first.
 // a folder inside WSL runs in WSL: a Windows uv would build a Windows .venv over WSL's; bash -l puts uv on PATH
-export const mcpEntry = (serverDir, url, command = 'uv') => {
+export const MEMORY_FOLDER_ENV = 'SPOOKLING_MEMORY_FOLDER';
+export const mcpEntry = (serverDir, folder, command = 'uv') => {
   const w = wslShare(serverDir);
-  if (!w) return { type: 'stdio', command, args: ['run', '--project', serverDir, 'spookling-memory', 'mcp'], env: { SPOOKLING_MEMORY_URL: url } };
+  if (!w) return { type: 'stdio', command, args: ['run', '--project', serverDir, 'spookling-memory', 'mcp'], env: folder ? { [MEMORY_FOLDER_ENV]: folder } : {} };
   const q = `'${w.path.replace(/'/g, `'\\''`)}'`;
+  const inside = folder ? wslShare(folder) : null; // the folder as WSL names it; one on a Windows drive or another distro is left out
   return {
     type: 'stdio', command: 'wsl.exe', args: ['-d', w.distro, '--', 'bash', '-lc', `exec uv run --project ${q} spookling-memory mcp`],
-    env: { SPOOKLING_MEMORY_URL: url, WSLENV: 'SPOOKLING_MEMORY_URL' },
+    env: inside && inside.distro === w.distro ? { [MEMORY_FOLDER_ENV]: inside.path, WSLENV: MEMORY_FOLDER_ENV } : {},
   };
 };
 

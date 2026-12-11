@@ -3,9 +3,12 @@
 // repeat adds nothing and a half-logged session gets only its missing tail. log.jsonl is only ever appended to; the uploader sends
 // the new turns with the next session stop. Codex rollouts are not scanned: their session id is not read from the file here.
 import { closeSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { basename, join, resolve, sep } from 'node:path';
 
+// the one way to the local memory server, shared with the hooks: found through its address file, believed only with its stamp
+const local = createRequire(import.meta.url)('../../hooks/local.cjs');
 const WIN = process.platform === 'win32';
 const norm = (p) => { let r = resolve(p); try { r = realpathSync(r); } catch { /* a folder that is gone: as written */ } return WIN ? r.toLowerCase() : r; };
 const within = (dir, root) => { const d = norm(dir), r = norm(root); return d === r || d.startsWith(r.endsWith(sep) ? r : r + sep); };
@@ -44,10 +47,13 @@ export function transcripts({ env = process.env, home = homedir(), since = null 
   return out.sort((a, b) => a.mtime - b.mtime);
 }
 
-async function post(url, body) {
-  const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(600000) });
-  if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
-  return res.json();
+const NO_SERVER = 'no Spookling Memory server answered for this folder; start it, then run this again';
+// where: { folder, home } for local.call. Throws NO_SERVER when none is running (or what answered is not the server).
+async function post(where, body) {
+  const r = await local.call({ ...where, route: '/v1/backfill', body: JSON.stringify(body), replyMs: local.SLOW_REPLY_MS });
+  if (!r.up) throw new Error(NO_SERVER);
+  if (r.status < 200 || r.status > 299) throw new Error(`${r.status} ${r.text.slice(0, 200)}`);
+  return JSON.parse(r.text);
 }
 
 /**
@@ -55,22 +61,21 @@ async function post(url, body) {
  * (user-scope memory: every project) or `all` is set. Resolves { sessions, logged, failed, note, error }.
  */
 export async function backfill({ project, home = homedir(), env = process.env, since = null, all = false, write = (s) => process.stdout.write(s), send = post } = {}) {
-  const port = Number(env.SPOOKLING_INIT_PORT) || 7447;
-  const url = `${(env.SPOOKLING_MEMORY_URL || `http://127.0.0.1:${port}`).replace(/\/+$/, '')}/v1/backfill`;
+  const where = { folder: join(project, '.memory'), home };
   const everything = all || norm(project) === norm(home);
   const mine = transcripts({ env, home, since }).filter((t) => everything || within(cwdOf(t.path) || '\0', project));
   let logged = 0, failed = 0, sessions = 0, note = '', error = '';
   for (const t of mine) {
     try {
-      const r = await send(url, { session_id: t.sessionId, transcript_path: t.path });
+      const r = await send(where, { session_id: t.sessionId, transcript_path: t.path });
       sessions += 1;
       logged += r.logged || 0;
       note = r.note || note;
       if (r.logged) write(`  ${t.sessionId}: ${r.logged} turn${r.logged === 1 ? '' : 's'} logged\n`);
     } catch (e) {
       failed += 1;
-      error = error || (e.cause?.code === 'ECONNREFUSED' || e.name === 'TypeError' ? `no Spookling Memory server answered at ${url}; start it, then run this again` : String(e.message));
-      if (/no Spookling Memory server/.test(error)) break;
+      error = error || String(e.message);
+      if (error === NO_SERVER) break;
     }
   }
   const text = `${logged} turn${logged === 1 ? '' : 's'} added from ${sessions} of ${mine.length} transcript${mine.length === 1 ? '' : 's'}`

@@ -1,11 +1,9 @@
 #!/usr/bin/env node
 // Claude Code UserPromptSubmit hook: POST stdin to the local server, print its reply, exit 0.
+// The server is found and checked by local.cjs: only a reply that carries its stamp is printed.
 if (process.env.SPOOKLING_TAGGING) process.exit(0); // a tagging call the server started
-const http = require('node:http');
+const local = require('./local.cjs');
 const pulse = require('./pulse.js');
-const url = (process.env.SPOOKLING_MEMORY_URL || 'http://127.0.0.1:7447').replace(/\/+$/, '') + '/v1/hook/user-prompt-submit';
-const CONNECT_MS = 1000; // the server must accept the connection within this: WSL drops a dead port instead of refusing it
-const REPLY_MS = 15000; // once connected, the longest the server may take to answer (it may be recalling)
 const done = () => process.exit(0);
 // Logged in: tell the model which session this is, so "share this chat" can name it. The id and nothing else. Never throws; nothing when logged out.
 const sessionLine = (p) => {
@@ -44,7 +42,7 @@ const emitCloud = (p, r) => {
 };
 process.stdin.on('end', async () => {
   const input = Buffer.concat(chunks);
-  let p = {}, up = false;
+  let p = {};
   try { p = JSON.parse(input) || {}; } catch {}
   try {
     const r = typeof p.prompt === 'string' && await require('./cloud.cjs').retrieve(p);
@@ -52,30 +50,20 @@ process.stdin.on('end', async () => {
     else if (r) return emitCloud(p, r);
   } catch { /* the local path below */ }
   try {
-    const req = http.request(url, { method: 'POST', headers: { 'content-type': 'application/json' }, timeout: CONNECT_MS }, (res) => {
-      let body = '';
-      res.setEncoding('utf8');
-      res.on('data', (d) => { body += d; });
-      res.on('end', () => {
-        if (res.statusCode !== 200 || !body) {
-          pulse.write(p, { event: 'prompt', up: true });
-          return emitOnlySession(p);
-        }
-        const c = pulse.counts(res.headers['x-spookling-pulse']);
-        pulse.write(p, { event: 'prompt', up: true, ...c });
-        // a transcript line only for recall about this prompt: standing rules alone come with every prompt
-        if (c.facts || c.events || c.chats) {
-          try { body = JSON.stringify({ ...JSON.parse(body), systemMessage: `👻 ${pulse.said(c)} from memory` }); } catch {}
-        }
-        process.stdout.write(withSession(body, p), done); // exit only once stdout has flushed
-      });
-    });
-    req.on('socket', (s) => s.once('connect', () => { up = true; req.setTimeout(REPLY_MS); }));
-    req.on('timeout', () => req.destroy());
-    req.on('error', () => {
-      pulse.write(p, { event: 'prompt', up });
+    const r = await local.call({ folder: local.folderOf(p), route: '/v1/hook/user-prompt-submit', body: input });
+    if (!r.up || r.status !== 200 || !r.text) {
+      pulse.write(p, { event: 'prompt', up: local.awake(r) });
       return emitOnlySession(p);
-    });
-    req.end(input);
+    }
+    // alert: the server's word for the user when its address file was touched (address.py, Watch); not a count
+    const { alert, ...c } = pulse.counts(r.pulse);
+    pulse.write(p, { event: 'prompt', up: true, ...c });
+    let body = r.text;
+    // a transcript line only for recall about this prompt: standing rules alone come with every prompt
+    const lines = [(c.facts || c.events || c.chats) && `👻 ${pulse.said(c)} from memory`, typeof alert === 'string' && alert && `⚠ ${alert}`].filter(Boolean);
+    if (lines.length) {
+      try { body = JSON.stringify({ ...JSON.parse(body), systemMessage: lines.join('\n') }); } catch {}
+    }
+    process.stdout.write(withSession(body, p), done); // exit only once stdout has flushed
   } catch { done(); }
 });
