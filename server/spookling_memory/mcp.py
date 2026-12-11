@@ -12,11 +12,7 @@ import logging
 import os
 import shlex
 import shutil
-import socket
 import subprocess
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -25,6 +21,8 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.resolve import Elicit, Resolve
 from mcp_types.version import is_version_at_least
 from pydantic import BaseModel, Field, create_model
+
+from . import client
 
 server = MCPServer("spookling-memory", instructions="Long-term memory for this user, kept on this machine. "
                    "memory_retrieve before answering from what the user said in past sessions. "
@@ -38,24 +36,24 @@ server = MCPServer("spookling-memory", instructions="Long-term memory for this u
                    "a change and return the exact `/spookling-rules` line (or `spookling rules` command) for the user to type or run. "
                    "Never run those yourself, never say the user agreed, and never edit a rule another way; when a request conflicts "
                    "with a project rule, raise the conflict with the user before writing any code.")
-_open = urllib.request.build_opener(urllib.request.ProxyHandler({})).open  # never send local memory through a proxy
+NO_SERVER = {  # client.NoServer.why -> what to tell the model; each starts the same, so one check finds them all
+    "no-server": "no Spookling Memory server is running for this folder; run `spookling-memory serve`",
+    "no-answer": "no Spookling Memory server answered (its address file names a port nothing listens on); run `spookling-memory serve`",
+    "no-reply": "no Spookling Memory server reply (it took the connection and did not answer in time)",
+    "not-spookling": "no Spookling Memory server on its port: another program answered, and its reply was not used",
+}
 
 
 def call(path: str, body: dict | None = None, raw: bytes | None = None):
-    url = os.environ.get("SPOOKLING_MEMORY_URL", "http://127.0.0.1:7447").rstrip("/") + path
-    data = raw if raw is not None else None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(url, data=data, method="GET" if data is None else "POST", headers={
-        "content-type": "application/octet-stream" if raw is not None else "application/json"})
+    """One stamped request to the local server, found through its address file (client.py). Never a fixed port."""
+    data = raw if raw is not None else b"" if body is None else json.dumps(body).encode()
     try:
-        # A dead port on WSL's mirrored network is dropped, not refused: a 300 s read timeout would hang the tool there.
-        u = urllib.parse.urlsplit(url)
-        socket.create_connection((u.hostname, u.port or 80), timeout=2).close()
-        with _open(req, timeout=300) as r:
-            out = r.read()
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"{path}: {e.code} {e.read().decode(errors='replace')}") from None
-    except (urllib.error.URLError, OSError) as e:
-        raise RuntimeError(f"no Spookling Memory server at {url} ({getattr(e, 'reason', e)}); run `spookling-memory serve`") from None
+        status, out, _ = client.request("GET" if raw is None and body is None else "POST", path, data,
+                                        "application/octet-stream" if raw is not None else "application/json")
+    except client.NoServer as e:
+        raise RuntimeError(NO_SERVER[e.why]) from None
+    if status >= 400:
+        raise RuntimeError(f"{path}: {status} {out.decode(errors='replace')}")
     return out if path == "/v1/export" else json.loads(out)
 
 

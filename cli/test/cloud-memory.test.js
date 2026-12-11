@@ -3,10 +3,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { envelope, listen, readReq, runHook, tmpHome } from './helpers.mjs';
+import { envelope, listen, memoryServer, readReq, runHook, tmpHome } from './helpers.mjs';
 import { ASK_BUDGET_MS, cloudBrief, startContext, cloudMode, cloudRetrieve, informative, installedMode, normalizeRemote, shownIds } from '../src/cloud-retrieve.js';
 import { setFeed, press } from '../src/term.js';
 import { MODES, detectInstall, newCtx, stepSmoke, stepTagger } from '../src/wizard.js';
@@ -339,24 +339,24 @@ test('startContext: the rules first and whole, the brief after them, cut first',
 
 // ---------------------------------------------------------------- the hooks: cloud first, then the local server, then nothing
 
-// A fake local memory server (the engine's hook endpoint)
+// A fake local memory server (the engine's hook endpoint): it stamps its replies, and hookEnv writes its address file into the home it is given
 async function fakeLocal() {
   const seen = [];
-  const srv = await listen(async (req, res) => {
-    await readReq(req);
-    seen.push(req.url);
-    envelope(res, 200, { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: 'LOCAL: metric units.' } });
-  });
-  return { seen, url: `http://127.0.0.1:${srv.address().port}`, close: () => new Promise((r) => { srv.closeAllConnections?.(); srv.close(r); }) };
+  const srv = await memoryServer({ reply: (req) => { seen.push(req.url); return { body: { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: 'LOCAL: metric units.' } } }; } });
+  return { seen, announce: srv.announce, close: srv.close };
 }
-const hookEnv = (home, work, api, local) => ({ HOME: home, USERPROFILE: home, CLAUDE_PROJECT_DIR: work, SPOOKLING_API_URL: api, SPOOKLING_MEMORY_URL: local, PATH: process.env.PATH });
+// local: a fakeLocal() the hooks should find, or nothing for a machine with no local server
+const hookEnv = (home, work, api, local) => {
+  if (local) local.announce(home);
+  return { HOME: home, USERPROFILE: home, CLAUDE_PROJECT_DIR: work, SPOOKLING_API_URL: api, PATH: process.env.PATH };
+};
 const input = (extra = {}) => ({ hook_event_name: 'UserPromptSubmit', session_id: 'sess-1', cwd: undefined, prompt: QUESTION, ...extra });
 
 test('UserPromptSubmit in cloud mode: the cloud answers and the local server is never asked', async () => {
   const api = await fakeApi(() => ok()), local = await fakeLocal();
   try {
     const home = cloudHome({ api: api.url }), work = workdir();
-    const r = await runHook(PROMPT_HOOK, input({ cwd: work }), hookEnv(home, work, api.url, local.url));
+    const r = await runHook(PROMPT_HOOK, input({ cwd: work }), hookEnv(home, work, api.url, local));
     assert.equal(r.code, 0, r.err);
     const out = JSON.parse(r.out);
     assert.equal(out.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
@@ -383,7 +383,7 @@ test('UserPromptSubmit in cloud mode: a 401, an unavailable engine, a timeout or
       try {
         local.seen.length = 0;
         const started = Date.now();
-        const r = await runHook(PROMPT_HOOK, input({ cwd: work, prompt }), { ...hookEnv(cloudHome({ api: api.url }), work, api.url, local.url), SPOOKLING_CLOUD_BUDGET_MS: '400' });
+        const r = await runHook(PROMPT_HOOK, input({ cwd: work, prompt }), { ...hookEnv(cloudHome({ api: api.url }), work, api.url, local), SPOOKLING_CLOUD_BUDGET_MS: '400' });
         assert.equal(r.code, 0, name);
         assert.match(JSON.parse(r.out).hookSpecificOutput.additionalContext, /LOCAL: metric units\./, name);
         assert.deepEqual(local.seen, ['/v1/hook/user-prompt-submit'], name);
@@ -399,7 +399,7 @@ test('UserPromptSubmit in cloud mode with the cloud down and no local server: no
   const url = dead.url;
   await dead.close();
   const work = workdir();
-  const r = await runHook(PROMPT_HOOK, input({ cwd: work }), hookEnv(cloudHome({ api: url }), work, url, 'http://127.0.0.1:9'));
+  const r = await runHook(PROMPT_HOOK, input({ cwd: work }), hookEnv(cloudHome({ api: url }), work, url));
   assert.equal(r.code, 0);
   assert.equal(r.err, '');
   assert.deepEqual(JSON.parse(r.out), { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: 'Spookling session: sess-1' } });
@@ -409,7 +409,7 @@ test('UserPromptSubmit outside cloud mode never contacts the cloud', async () =>
   const api = await fakeApi(() => ok()), local = await fakeLocal();
   try {
     const work = workdir();
-    const r = await runHook(PROMPT_HOOK, input({ cwd: work }), hookEnv(cloudHome({ api: api.url, mode: 'keys' }), work, api.url, local.url));
+    const r = await runHook(PROMPT_HOOK, input({ cwd: work }), hookEnv(cloudHome({ api: api.url, mode: 'keys' }), work, api.url, local));
     assert.match(JSON.parse(r.out).hookSpecificOutput.additionalContext, /LOCAL/);
     assert.equal(api.seen.length, 0);
   } finally { await api.close(); await local.close(); }
@@ -419,7 +419,7 @@ test('the .sh variant hands a cloud-mode install to the node hook', { skip: proc
   const api = await fakeApi(() => ok());
   try {
     const home = cloudHome({ api: api.url }), work = workdir();
-    const r = await run('bash', [join(ROOT, 'hooks', 'user-prompt-submit.sh')], { input: JSON.stringify(input({ cwd: work })), env: hookEnv(home, work, api.url, 'http://127.0.0.1:9') });
+    const r = await run('bash', [join(ROOT, 'hooks', 'user-prompt-submit.sh')], { input: JSON.stringify(input({ cwd: work })), env: hookEnv(home, work, api.url) });
     assert.equal(r.status, 0, r.stderr);
     assert.match(JSON.parse(r.stdout).hookSpecificOutput.additionalContext, /^We chose Postgres/);
   } finally { await api.close(); }
@@ -430,7 +430,7 @@ test('Claude Code SessionStart hook: the brief once per session, nothing otherwi
   const api = await fakeApi(() => reply);
   try {
     const home = cloudHome({ api: api.url }), work = workdir();
-    const env = hookEnv(home, work, api.url, 'http://127.0.0.1:9');
+    const env = hookEnv(home, work, api.url);
     const start = (id) => runHook(SESSION_HOOK, { hook_event_name: 'SessionStart', session_id: id, cwd: work, source: 'startup' }, env);
     const first = await start('s1');
     assert.equal(first.code, 0, first.err);
@@ -445,7 +445,7 @@ test('Claude Code SessionStart hook: the rules before the brief, the rules alone
   let reply = { data: { brief: 'Building billing.', status: 'ok', rules: RULES, ruleIds: RID } };
   const api = await fakeApi(() => reply);
   const home = cloudHome({ api: api.url }), work = workdir();
-  const env = hookEnv(home, work, api.url, 'http://127.0.0.1:9');
+  const env = hookEnv(home, work, api.url);
   const start = (id, e = env) => runHook(SESSION_HOOK, { hook_event_name: 'SessionStart', session_id: id, cwd: work, source: 'startup' }, e);
   try {
     const both = JSON.parse((await start('s1')).out);
@@ -465,7 +465,7 @@ test('Claude Code SessionStart hook: the rules before the brief, the rules alone
 test('Codex SessionStart in cloud mode: the rules before the brief, ruleIds recorded, nothing offline', async () => {
   const api = await fakeApi((r) => (r.url.startsWith('/memory/context') ? { data: { brief: 'Brief for Codex.', status: 'ok', rules: RULES, ruleIds: RID } } : ok()));
   const home = cloudHome({ api: api.url }), work = workdir();
-  const env = hookEnv(home, work, api.url, 'http://127.0.0.1:9');
+  const env = hookEnv(home, work, api.url);
   const start = (id) => runHook(CODEX_HOOK, { hook_event_name: 'SessionStart', session_id: id, cwd: work, transcript_path: '/chat.jsonl' }, env);
   try {
     const s = JSON.parse((await start('cx1')).out);
@@ -484,7 +484,7 @@ test('Codex hook in cloud mode: prompt from the cloud, brief at SessionStart, lo
   const local = await fakeLocal();
   try {
     const home = cloudHome({ api: api.url }), work = workdir();
-    const env = hookEnv(home, work, api.url, local.url);
+    const env = hookEnv(home, work, api.url, local);
     const codexInput = (ev, extra = {}) => ({ hook_event_name: ev, session_id: 'cx1', cwd: work, prompt: QUESTION, transcript_path: '/chat.jsonl', ...extra });
     const start = await runHook(CODEX_HOOK, codexInput('SessionStart'), env);
     const s = JSON.parse(start.out);
@@ -497,8 +497,9 @@ test('Codex hook in cloud mode: prompt from the cloud, brief at SessionStart, lo
     reply = ok({ status: 'unavailable' });
     const fall = JSON.parse((await runHook(CODEX_HOOK, codexInput('UserPromptSubmit', { prompt: 'How do we deploy the worker to staging?' }), env)).out);
     assert.equal(fall.hookSpecificOutput.additionalContext, 'LOCAL: metric units.');
-    // both down: nothing, no error
-    const bothDown = await runHook(CODEX_HOOK, codexInput('UserPromptSubmit', { prompt: 'Explain the retry policy for webhooks please' }), { ...env, SPOOKLING_MEMORY_URL: 'http://127.0.0.1:9', SPOOKLING_API_URL: 'http://127.0.0.1:9' });
+    // both down (no address file: no local server): nothing, no error
+    rmSync(local.announce(home));
+    const bothDown = await runHook(CODEX_HOOK, codexInput('UserPromptSubmit', { prompt: 'Explain the retry policy for webhooks please' }), { ...env, SPOOKLING_API_URL: 'http://127.0.0.1:9' });
     assert.deepEqual([bothDown.code, bothDown.out, bothDown.err], [0, '', '']);
   } finally { await api.close(); await local.close(); }
 });
@@ -529,17 +530,18 @@ test('UserPromptSubmit, cloud unavailable with rules: rules first, then the loca
   const api = await fakeApi(() => reply), local = await fakeLocal();
   try {
     const home = cloudHome({ api: api.url }), work = workdir();
-    const env = hookEnv(home, work, api.url, local.url);
+    const env = hookEnv(home, work, api.url, local);
     const cc = JSON.parse((await runHook(PROMPT_HOOK, input({ cwd: work }), env)).out);
     assert.equal(cc.hookSpecificOutput.additionalContext, `${RULES}\nLOCAL: metric units.\nSpookling session: sess-1`);
     assert.deepEqual(shownIds(home, 'sess-1'), ['rule:r_1@1']);
     const cx = JSON.parse((await runHook(CODEX_HOOK, { hook_event_name: 'UserPromptSubmit', session_id: 'cx9', cwd: work, prompt: QUESTION, transcript_path: '/chat.jsonl' }, env)).out);
     assert.equal(cx.hookSpecificOutput.additionalContext, `${RULES}\nLOCAL: metric units.`);
     assert.deepEqual(shownIds(home, 'cx9'), ['rule:r_1@1']);
-    // local server down too: the rules alone
-    const down = { ...env, SPOOKLING_MEMORY_URL: 'http://127.0.0.1:9' };
-    const c2 = JSON.parse((await runHook(CODEX_HOOK, { hook_event_name: 'UserPromptSubmit', session_id: 'cx8', cwd: work, prompt: QUESTION, transcript_path: '/chat.jsonl' }, down)).out);
+    // local server down too (no address file): the rules alone
+    rmSync(local.announce(home));
+    const c2 = JSON.parse((await runHook(CODEX_HOOK, { hook_event_name: 'UserPromptSubmit', session_id: 'cx8', cwd: work, prompt: QUESTION, transcript_path: '/chat.jsonl' }, env)).out);
     assert.equal(c2.hookSpecificOutput.additionalContext, RULES);
+    local.announce(home);
     // unavailable without rules: the local answer alone, unchanged
     reply = ok({ status: 'unavailable' });
     const plain = JSON.parse((await runHook(PROMPT_HOOK, input({ cwd: work, session_id: 'sess-2' }), env)).out);

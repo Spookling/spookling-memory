@@ -8,7 +8,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import http from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { tmpHome } from './helpers.mjs';
+import { memoryServer, tmpHome } from './helpers.mjs';
 import { TAGGERS } from '../src/wizard.js';
 
 const BIN = fileURLToPath(new URL('../../bin/spookling-memory.js', import.meta.url));
@@ -97,10 +97,9 @@ test('install, login, pending share, upload, shared, unshare, uninstall: nothing
   const settings = join(home, '.claude', 'settings.json');
   writeFileSync(settings, `${JSON.stringify(THEIRS, null, 2)}\n`);
   const api = await cloud();
-  // the local memory server the wizard probes
-  const memory = http.createServer((req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ n_events: 0, tagger: { model: TAGGERS[0].model, via: 'openrouter' } })); });
-  await new Promise((r) => memory.listen(0, '127.0.0.1', r));
-  initPort = memory.address().port;
+  // the local memory server as the wizard finds it: an address file in this home, stamped replies
+  const memory = await memoryServer({ home, folder: join(project, '.memory'), reply: () => ({ body: { n_events: 0, tagger: { model: TAGGERS[0].model, via: 'openrouter' } } }) });
+  initPort = memory.port;
   try {
     // install (user scope), allowing the share tools
     let r = await cli(home, project, ['init', '--scope', 'user', '--no-ghost', '--no-anim', '--allow-share']);
@@ -162,5 +161,5 @@ test('install, login, pending share, upload, shared, unshare, uninstall: nothing
     r = await cli(home, project, ['uninstall', '--scope', 'user']);
     assert.equal(r.status, 0, r.out);
     assert.deepEqual(JSON.parse(readFileSync(settings, 'utf8')), THEIRS);
-  } finally { api.server.close(); memory.close(); }
+  } finally { api.server.close(); await memory.close(); }
 });

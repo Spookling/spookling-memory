@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Claude Code Stop hook: POST stdin to the local server, print nothing, exit 0.
+# Claude Code Stop hook (macOS and Linux; the .js is for any OS): one stamped POST of stdin to the local server, print nothing, exit 0.
 [ -n "${SPOOKLING_TAGGING:-}" ] && exit 0  # a tagging call the server started
-curl -sf --noproxy '*' --connect-timeout 1 --max-time 15 -H 'content-type: application/json' --data-binary @- \
-  "${SPOOKLING_MEMORY_URL:-http://127.0.0.1:7447}/v1/hook/stop" >/dev/null || true
+. "$(cd "$(dirname "$0")" && pwd)/local.sh" 2>/dev/null || exit 0  # the server's address file, the stamps
+spk_call /v1/hook/stop 15 >/dev/null
 exit 0

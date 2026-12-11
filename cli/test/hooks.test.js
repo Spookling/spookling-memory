@@ -2,17 +2,17 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync, spawn } from 'node:child_process';
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
-import http from 'node:http';
 import { homedir } from 'node:os';
 import path, { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { tmpHome } from './helpers.mjs';
+import { memoryServer, tmpHome } from './helpers.mjs';
 import {
   addHooks, removeHooks, addMcp, removeMcp, claudeDesktopConfigPath, hookHandlers, mcpEntry, mcpPath, settingsPath, wiring, readJson,
-  isOurs, wslShare, HOOK_FILES, MCP_NAME,
+  isOurs, wslShare, wslHomeOnShare, HOOK_FILES, MCP_NAME,
 } from '../src/hooks.js';
 
-const URL = 'http://127.0.0.1:7447';
+const URL = 'http://127.0.0.1:7447'; // what older installs put in their hook commands and MCP entries
+const FOLDER = '/work/app/.memory';
 const cmds = hookHandlers('/opt/spookling-memory/hooks', path.posix);
 const theirs = { type: 'command', command: 'npm run lint' };
 const user = {
@@ -73,22 +73,22 @@ const HOOKS = fileURLToPath(new globalThis.URL('../../hooks/', import.meta.url))
 const spaced = () => {
   const d = join(tmpHome('spk-'), "Jane O'Neil $pace", 'spookling-memory', 'hooks');
   mkdirSync(d, { recursive: true });
-  for (const f of [...new Set(Object.values(HOOK_FILES)), 'pulse.js']) copyFileSync(join(HOOKS, f), join(d, f));
+  for (const f of [...new Set(Object.values(HOOK_FILES)), 'pulse.js', 'local.cjs']) copyFileSync(join(HOOKS, f), join(d, f));
   return hookHandlers(d);
 };
 // a home and project of their own: a hook writes .memory/pulse.json, never into the real ~/.memory
 const sandbox = () => { const d = tmpHome('spk-home-'); return { HOME: d, USERPROFILE: d, CLAUDE_PROJECT_DIR: d }; };
 const run = (h, url, input, env = sandbox()) => new Promise((res) => {
-  const c = spawn(h.command, h.args, { env: { ...process.env, SPOOKLING_MEMORY_URL: url, ...env } });
+  const c = spawn(h.command, h.args, { env: { ...process.env, ...(url && { SPOOKLING_MEMORY_URL: url }), ...env } });
   let out = '';
   c.stdout.on('data', (d) => { out += d; });
   c.on('close', (code) => res({ code, out }));
   c.stdin.end(input);
 });
 
-test('exec form: with no server the hooks print nothing and exit 0, within seconds even if the connect hangs', async () => {
+test('exec form: with no server the hooks print nothing and exit 0, within seconds; the address in SPOOKLING_MEMORY_URL is never tried', async () => {
   const hs = spaced(), t = Date.now();
-  // 10.255.255.1 is not routed: the connect hangs, as a dead port on WSL's mirrored network does
+  // 10.255.255.1 is not routed: a connect to it would hang. The variable is not read and there is no address file: nothing is sent
   for (const h of Object.values(hs)) assert.deepEqual(await run(h, 'http://10.255.255.1:7447', '{"prompt":"hi"}'), { code: 0, out: '' });
   assert.ok(Date.now() - t < 10000);
   const env = { ...process.env, ...sandbox(), SPOOKLING_MEMORY_URL: 'http://127.0.0.1:9' };
@@ -101,25 +101,18 @@ test('in place, under the package\'s ESM package.json, the hooks still run as Co
 
 test('exec form: UserPromptSubmit prints the server reply whole; Stop and PreCompact print nothing', async () => {
   const reply = JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: 'x'.repeat(9990) } });
-  const seen = [];
-  const srv = http.createServer((req, res) => {
-    let body = '';
-    req.on('data', (d) => { body += d; });
-    req.on('end', () => {
-      seen.push([req.url, req.headers['content-type'], body]);
-      res.setHeader('content-type', 'application/json');
-      res.end(req.url.endsWith('user-prompt-submit') ? reply : '{}');
-    });
-  });
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  const url = `http://127.0.0.1:${srv.address().port}`, hs = spaced(), input = '{"session_id":"s","prompt":"caf\u00e9"}';
+  const env = sandbox();
+  mkdirSync(join(env.HOME, '.memory'));
+  // the server as the hooks find it: its address file in this home, its replies stamped
+  const srv = await memoryServer({ home: env.HOME, folder: join(env.HOME, '.memory'), reply: (req) => ({ body: req.url.endsWith('user-prompt-submit') ? reply : '{}' }) });
+  const hs = spaced(), input = '{"session_id":"s","prompt":"caf\u00e9"}';
   try {
-    assert.deepEqual(await run(hs.UserPromptSubmit, url, input), { code: 0, out: reply });
-    assert.deepEqual(await run(hs.Stop, url, input), { code: 0, out: '' });
-    assert.deepEqual(await run(hs.PreCompact, url, input), { code: 0, out: '' });
-  } finally { srv.close(); }
-  assert.deepEqual(seen.map((s) => s[0]), ['/v1/hook/user-prompt-submit', '/v1/hook/stop', '/v1/hook/pre-compact']);
-  assert.ok(seen.every((s) => s[1] === 'application/json' && s[2] === input));
+    assert.deepEqual(await run(hs.UserPromptSubmit, undefined, input, env), { code: 0, out: reply });
+    assert.deepEqual(await run(hs.Stop, undefined, input, env), { code: 0, out: '' });
+    assert.deepEqual(await run(hs.PreCompact, undefined, input, env), { code: 0, out: '' });
+  } finally { await srv.close(); }
+  assert.deepEqual(srv.got.map((s) => s.url), ['/v1/hook/user-prompt-submit', '/v1/hook/stop', '/v1/hook/pre-compact']);
+  assert.ok(srv.got.every((s) => s.headers['content-type'] === 'application/json' && s.body === input));
 });
 
 test('addHooks on an empty file adds the four events', () => {
@@ -179,17 +172,22 @@ test('isOurs only matches our scripts under a spookling path', () => {
 
 test('MCP entry is added, kept beside others, and removed cleanly', () => {
   const cfg = { mcpServers: { github: { command: 'gh-mcp' } } };
-  const entry = mcpEntry('/opt/spookling-memory/server', URL);
+  const entry = mcpEntry('/opt/spookling-memory/server', FOLDER);
   const out = addMcp(cfg, entry);
   assert.deepEqual(out.mcpServers.github, cfg.mcpServers.github);
   assert.deepEqual(out.mcpServers[MCP_NAME], {
     type: 'stdio', command: 'uv',
     args: ['run', '--project', '/opt/spookling-memory/server', 'spookling-memory', 'mcp'],
-    env: { SPOOKLING_MEMORY_URL: URL },
+    env: { SPOOKLING_MEMORY_FOLDER: FOLDER }, // the memory folder, never a port: the tools find the server through its address file
   });
+  assert.deepEqual(mcpEntry('/opt/spookling-memory/server').env, {}, 'no folder set up (cloud mode, an update run elsewhere): nothing to name');
+  // an entry from an older version named the fixed port: rewiring replaces it whole, so that URL is gone
+  const old = { ...cfg, mcpServers: { ...cfg.mcpServers, [MCP_NAME]: { ...entry, args: ['run', '--project', '/opt/spookling-memory/0.2.8/server', 'spookling-memory', 'mcp'], env: { SPOOKLING_MEMORY_URL: URL } } } };
+  assert.deepEqual(addMcp(old, entry), out);
+  assert.ok(!JSON.stringify(addMcp(old, entry)).includes('SPOOKLING_MEMORY_URL'));
   assert.deepEqual(removeMcp(out), cfg);
   const desktop = { preferences: { sidebarMode: 'chat' }, coworkUserFilesPath: '/Users/alex/Claude' };
-  const absolute = mcpEntry('/opt/spookling-memory/0.1.3/server', URL, '/opt/homebrew/bin/uv');
+  const absolute = mcpEntry('/opt/spookling-memory/0.1.3/server', FOLDER, '/opt/homebrew/bin/uv');
   const merged = addMcp(desktop, absolute);
   assert.equal(merged.preferences.sidebarMode, 'chat');
   assert.equal(merged.coworkUserFilesPath, desktop.coworkUserFilesPath);
@@ -203,7 +201,7 @@ test('MCP entry is added, kept beside others, and removed cleanly', () => {
 
 test('wiring reports what is in place', () => {
   assert.deepEqual(wiring({}, {}), { events: [], mcp: false });
-  const s = addHooks(user, cmds), m = addMcp({}, mcpEntry('/x', URL));
+  const s = addHooks(user, cmds), m = addMcp({}, mcpEntry('/x', FOLDER));
   const w = wiring(s, m);
   assert.deepEqual([w.events.sort(), w.mcp], [['PreCompact', 'SessionEnd', 'Stop', 'UserPromptSubmit'], true]);
 });
@@ -223,13 +221,23 @@ test('a server folder inside WSL, seen from Windows, runs through wsl.exe, never
   assert.deepEqual(wslShare('\\\\wsl$\\Debian\\srv\\'), { distro: 'Debian', path: '/srv' });
   assert.equal(wslShare('C:\\src\\server'), null);
   assert.equal(wslShare('/home/jane/server'), null);
-  assert.deepEqual(mcpEntry(dir, URL), {
+  // where that server keeps its address file, as Windows reaches it: the share the clone was opened through + WSL's $HOME
+  assert.equal(wslHomeOnShare(dir, "/home/jane o'neil"), "\\\\wsl.localhost\\Ubuntu-24.04\\home\\jane o'neil");
+  assert.equal(wslHomeOnShare('\\\\wsl$\\Debian\\srv\\', '/root/'), '\\\\wsl$\\Debian\\root');
+  assert.equal(wslHomeOnShare(dir, '/'), '\\\\wsl.localhost\\Ubuntu-24.04');
+  for (const [share, home] of [['C:\\src\\server', '/home/jane'], [dir, 'home/jane'], [dir, ''], [dir, undefined], [dir, 'C:\\Users\\jane'], [dir, '/home/jane\nrm -rf']]) {
+    assert.equal(wslHomeOnShare(share, home), null, `${share} + ${home}`);
+  }
+  const mem = "\\\\wsl.localhost\\Ubuntu-24.04\\home\\jane o'neil\\app\\.memory";
+  assert.deepEqual(mcpEntry(dir, mem), {
     type: 'stdio', command: 'wsl.exe',
     args: ['-d', 'Ubuntu-24.04', '--', 'bash', '-lc', "exec uv run --project '/home/jane o'\\''neil/spookling-memory/server' spookling-memory mcp"],
-    env: { SPOOKLING_MEMORY_URL: URL, WSLENV: 'SPOOKLING_MEMORY_URL' },
+    env: { SPOOKLING_MEMORY_FOLDER: "/home/jane o'neil/app/.memory", WSLENV: 'SPOOKLING_MEMORY_FOLDER' }, // the folder as WSL names it
   });
+  assert.deepEqual(mcpEntry(dir, 'C:\\work\\app\\.memory').env, {}, 'a folder WSL cannot name is left out');
+  assert.deepEqual(mcpEntry(dir, '\\\\wsl.localhost\\Debian\\srv\\.memory').env, {}, 'another distro');
   // the quoted path survives bash
-  const r = spawnSync('bash', ['-c', mcpEntry(dir, URL).args[5].replace('exec uv run --project', 'printf %s')], { encoding: 'utf8' });
+  const r = spawnSync('bash', ['-c', mcpEntry(dir, mem).args[5].replace('exec uv run --project', 'printf %s')], { encoding: 'utf8' });
   if (!r.error) assert.equal(r.stdout, "/home/jane o'neil/spookling-memory/serverspookling-memorymcp");
 });
 

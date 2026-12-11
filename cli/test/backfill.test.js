@@ -4,7 +4,7 @@ import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { backfill, transcripts } from '../src/backfill.js';
 import { main } from '../src/main.js';
-import { envelope, listen, readReq, tmpHome } from './helpers.mjs';
+import { memoryServer, tmpHome } from './helpers.mjs';
 
 // ~/.claude/projects/<folder>/<session>.jsonl, written in a temp home: never the real one
 function setup() {
@@ -24,17 +24,18 @@ function setup() {
   return { home, project, other };
 }
 
-// a stand-in for POST /v1/backfill that counts what it already holds per session, as Store.ingest does
-async function fakeServer(held = new Map()) {
+// a stand-in for POST /v1/backfill that counts what it already holds per session, as Store.ingest does.
+// It is the project's memory server as backfill finds it: an address file in this home, stamped replies.
+async function fakeServer(home, project, held = new Map()) {
   const calls = [];
-  const server = await listen(async (req, res) => {
-    const b = await readReq(req);
+  const server = await memoryServer({ home, folder: join(project, '.memory'), reply: (req, text) => {
+    const b = JSON.parse(text);
     calls.push(b.session_id);
     const had = held.get(b.session_id) || 0;
     held.set(b.session_id, 2);
-    envelope(res, 200, { logged: 2 - had });
-  });
-  return { server, calls, env: { SPOOKLING_MEMORY_URL: `http://127.0.0.1:${server.address().port}` } };
+    return { body: { logged: 2 - had } };
+  } });
+  return { server, calls };
 }
 
 test('backfill finds this project\'s transcripts, newest changes only with --since', () => {
@@ -47,10 +48,10 @@ test('backfill finds this project\'s transcripts, newest changes only with --sin
 
 test('backfill is idempotent: a second run adds nothing, and only this project is read', async () => {
   const { home, project } = setup();
-  const { server, calls, env } = await fakeServer();
+  const { server, calls } = await fakeServer(home, project);
   const say = [];
   try {
-    const run = (extra = {}) => backfill({ project, home, env: { ...env, CLAUDE_CONFIG_DIR: join(home, '.claude') }, write: (s) => say.push(s), ...extra });
+    const run = (extra = {}) => backfill({ project, home, env: { CLAUDE_CONFIG_DIR: join(home, '.claude') }, write: (s) => say.push(s), ...extra });
     const first = await run();
     assert.equal(first.logged, 4);
     assert.deepEqual(calls.sort(), ['new-mine', 'old-mine']); // new-other was written in another project
@@ -64,13 +65,14 @@ test('backfill is idempotent: a second run adds nothing, and only this project i
     calls.length = 0;
     await run({ all: true });
     assert.equal(calls.length, 3);
-  } finally { server.close(); }
+    assert.ok(server.got.every((q) => q.url === '/v1/backfill' && q.method === 'POST'));
+  } finally { await server.close(); }
 });
 
 test('backfill with the server down says so and fails', async () => {
   const { home, project } = setup();
   const say = [];
-  const r = await backfill({ project, home, env: { CLAUDE_CONFIG_DIR: join(home, '.claude'), SPOOKLING_MEMORY_URL: 'http://127.0.0.1:9' }, write: (s) => say.push(s) });
+  const r = await backfill({ project, home, env: { CLAUDE_CONFIG_DIR: join(home, '.claude') }, write: (s) => say.push(s) });
   assert.equal(r.logged, 0);
   assert.match(r.error, /no Spookling Memory server answered/);
 });

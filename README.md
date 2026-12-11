@@ -274,6 +274,10 @@ npx spookling backfill [--since <date>] [--all]   # log turns missing from .memo
 npx spookling uninstall            # remove the hooks and the MCP entry; keep .memory/
 npx spookling update [--check] [--version x [--force]]   # install the newest version and re-wire what you already set up
 npx spookling restore [<timestamp>] [--yes]   # list the config backups, or put one run's files back
+npx spookling export <file>        # save the whole local memory to a .spookling archive
+npx spookling import <file>        # restore an archive into an empty memory
+npx spookling reset [--undo]       # start the memory fresh from now, or reverse that; nothing is deleted
+npx spookling api GET /v1/stats    # one request to your local memory server, as curl did before
 npx spookling login                # sign in in the browser; init never logs in
 npx spookling logout               # forget the saved token
 npx spookling whoami               # who you are, the API and your default org
@@ -287,7 +291,7 @@ npx spookling autoshare <project> on|off   # share every new session of a projec
 npx spookling delete <session id>   # delete an uploaded session from the cloud (--all for every one)
 ```
 
-The team commands are explained under [Team memory](#team-memory), `update` under [Updating](#updating) and `restore` under [Backups and restore](#backups-and-restore); `cli/README.md` has the flags.
+The team commands are explained under [Team memory](#team-memory), `update` under [Updating](#updating), `restore` under [Backups and restore](#backups-and-restore), `export` and `import` under [Your memory moves with you](#your-memory-moves-with-you), `reset` under [Reset without regret](#reset-without-regret) and `api` under [How the hooks find the server](#how-the-hooks-find-the-server); `cli/README.md` has the flags.
 
 `spookling init` stays offline. `spookling login` is the separate step that connects you to the Spookling app:
 
@@ -305,7 +309,7 @@ It opens with a cutscene: the Spookling wordmark builds in block letters and the
 1. **Checks your machine.** Node, then uv. No uv? It shows the one-line install for your OS and offers to run it.
 2. **Asks which harness you use.** Claude Code or Codex. Codex users review/trust the installed hooks through `/hooks`.
 3. **Asks how the tagger should run.** Three choices, in the table below. A key is typed hidden, saved to `.memory/keys.env`, and never printed.
-4. **Installs the local memory server.** It copies the server and the hooks to a folder per user and version: `~/.spookling-memory/<version>/`, or `%LOCALAPPDATA%\spookling-memory\<version>\` on Windows. It runs `uv sync` there and starts the server on 127.0.0.1:7447. Nothing Claude Code runs lives in the npx cache.
+4. **Installs the local memory server.** It copies the server and the hooks to a folder per user and version: `~/.spookling-memory/<version>/`, or `%LOCALAPPDATA%\spookling-memory\<version>\` on Windows. It runs `uv sync` there and starts the server on 127.0.0.1, port 7447, or a free port when another program holds 7447. Nothing Claude Code runs lives in the npx cache.
 5. **Wires Claude Code.** Three hooks that call the server: `Stop` saves the chat when it ends, `UserPromptSubmit` hands the right lines to each prompt, `PreCompact` copies the survivor block out before the squash. Plus the MCP server, so Claude can call the memory tools, and, if you say yes, the ghost in the status line. `--scope project` (the default) writes this project's files; `--scope user` writes yours, for every project.
 6. **Runs a smoke test.** It asks the server for its stats. You see it answer before you leave the wizard.
 7. **Shows a done screen.** The ghost flies once more. "Spookling Memory is in."
@@ -335,8 +339,26 @@ Every turn is written to `.memory/log.jsonl` before the tagger is asked, so a ke
 | `.mcp.json` (project) or Claude Code's user MCP list (user) | the `spookling-memory` server and its tools, `memory_retrieve` and `memory_reset` among them |
 | `.codex/config.toml` (project) or `~/.codex/config.toml` (user), Codex only | the `spookling-memory` MCP server as `[mcp_servers.spookling-memory]`, so Codex can call the memory and team tools. Codex loads a project file only for a trusted project |
 | `.memory/` | your memory, your tagger's key in `keys.env`, the server's pid and log, and a `.gitignore` that keeps the key and the caches out of git |
+| `~/.spookling/servers/` | written by the server, not by `init`: one small address file per running server (its port, its pid and a secret), readable by you only and removed when the server stops |
 
 Every other key in those files is kept. A file that is not valid JSON is left alone and reported, never overwritten. In an interactive session, Claude Code runs the hooks once you trust the folder, and asks you once to approve a project `.mcp.json` server. `/hooks` and `/mcp` show what is wired. With the server down, the hooks print nothing and exit 0 within about a second, so a prompt is never blocked.
+
+### How the hooks find the server
+
+Nothing looks for the server on a fixed port. When it starts, the server writes an address file in `~/.spookling/servers/`: its port, its pid and a secret made new at every start. Only your account can read it.
+
+- **Finding it.** The hooks, the MCP tools and the `spookling` commands read that file. No file, a pid that is not running, or a file from before the last reboot means "no server": nothing is sent, and the hook exits 0.
+- **Stamps.** Every request carries a stamp made with the secret (HMAC-SHA256), and every reply carries one too. A reply without the right stamp is not printed and not believed. So another program that holds port 7447 gets no prompts, and nothing it says reaches Claude.
+- **`spookling api`.** `curl http://127.0.0.1:7447/...` no longer finds a server that took another port. `spookling api <METHOD> <path> [<json>]` does the same request, finds the port and stamps it: `spookling api GET /v1/stats`.
+- **`init --require-signed`** (off by default). The server then refuses every request without the stamp with a 401, and refuses a stamped request it has seen before or whose time is more than 5 minutes off. Without the flag, any program on your machine can still call the server (export, reset, ingest), as before. Later `init` and `update` runs keep the setting; `init --no-require-signed` turns it off.
+- **If the file is changed.** Once a minute the server reads its own file. If it is gone or was changed by another program, the server puts it back and tells you: one line on your next prompt, an `address` line in `spookling status`, and the details in `.memory/server.log`.
+
+What this does not protect against, said plainly:
+
+- **A program running as you.** It can read the secret, edit your hooks and read the log. The warning above detects a changed file; it does not prevent one.
+- **A killed server whose pid and port are both taken by other programs** while the PC stays on: the hooks still follow its file, so prompts reach the program on that port until the server starts again. Its replies are still rejected. A clean stop and a reboot are covered.
+- **Hiding the prompt.** A stamp proves who sent a request; it does not encrypt it.
+- **The `.sh` hooks** (macOS and Linux, not wired by `init`) find the server and check stamps the same way, but do not show the changed-file line.
 
 ### Advanced
 
@@ -523,11 +545,13 @@ Everything else rebuilds: facts, events, rules, names, the profile page, the sur
 So moving is one file. Export writes a `.spookling` archive of the two records. Import restores it into an empty memory and rebuilds every view. The same question gets the same context before and after.
 
 ```text
-memory_export      # MCP tool in Claude Code: writes the archive to a path you name
-memory_import      # MCP tool: restores it into an empty memory; the views rebuild
-GET  /v1/export    # the same over HTTP, on 127.0.0.1:7447
-POST /v1/import    # the archive, as application/octet-stream
+memory_export              # MCP tool in Claude Code: writes the archive to a path you name
+memory_import              # MCP tool: restores it into an empty memory; the views rebuild
+spookling export <file>    # the same from a terminal; the file is yours alone to read, and never replaces an existing one
+spookling import <file>    # restores it into an empty memory
 ```
+
+Over HTTP these are `GET /v1/export` and `POST /v1/import` (the archive as `application/octet-stream`); `spookling api GET /v1/export -o <file>` reaches them (see [How the hooks find the server](#how-the-hooks-find-the-server)).
 
 Import into a fresh install, before its first chat. The archive is the same for every harness. Start in Claude Code or Codex. Carry the same memory between them or to a new machine today, and to the Spookling app when it lands. Same facts, same rules, same history. No re-teaching. No vendor holding your past hostage.
 
@@ -549,11 +573,11 @@ Changed your mind? Undo appends the reverse ruling. Everything comes back as it 
 For builders:
 
 ```text
-POST /v1/reset         # one "reset" ruling at now
-POST /v1/reset/undo    # the reverse ruling; everything returns
+spookling reset            # one "reset" ruling at now; asks first (--yes skips the question, --note "<why>" records a reason)
+spookling reset --undo     # the reverse ruling; everything returns
 ```
 
-The same reset is the `memory_reset` MCP tool in Claude Code (`undo: true` reverses it). The reset button in the Spookling app calls `POST /v1/reset`. This repo ships the endpoint; the button lives in the app.
+The same reset is the `memory_reset` MCP tool in Claude Code (`undo: true` reverses it). Over HTTP it is `POST /v1/reset` and `POST /v1/reset/undo`. The reset button in the Spookling app calls `POST /v1/reset`. This repo ships the endpoint; the button lives in the app. A server started with `init --require-signed` answers 401 to any request without its stamp, so a button that sends a plain request does not work with that setting.
 
 Reset is not delete. If you need data gone for good, that is the purge command, which is on the list (see Privacy).
 
@@ -590,7 +614,7 @@ What leaves your machine, and when:
 
 - **If you log in, finished sessions upload to the Spookling app,** private to you until you share them (see [Team memory](#team-memory)). Without a login nothing is uploaded.
 
-The server listens on 127.0.0.1 only. Pasted secrets can land in the log. Each new turn has its keys and tokens masked before it is logged (`sk-` keys, AWS key IDs, GitHub tokens, `NAME_TOKEN=value` lines), and uploaded turns are masked again, with JWTs, private-key blocks, URL credentials, Slack tokens and Stripe keys added. A secret in another shape gets through, and the log is append-only. A purge command is on the list. Keep `.memory/` out of shared repos until then.
+The server listens on 127.0.0.1 only. The hooks and tools find it through an address file only you can read, and use a reply only when it carries the server's stamp; what that does and does not cover is under [How the hooks find the server](#how-the-hooks-find-the-server). Pasted secrets can land in the log. Each new turn has its keys and tokens masked before it is logged (`sk-` keys, AWS key IDs, GitHub tokens, `NAME_TOKEN=value` lines), and uploaded turns are masked again, with JWTs, private-key blocks, URL credentials, Slack tokens and Stripe keys added. A secret in another shape gets through, and the log is append-only. A purge command is on the list. Keep `.memory/` out of shared repos until then.
 
 ---
 

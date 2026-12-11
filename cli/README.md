@@ -6,12 +6,18 @@ The install wizard for Spookling Memory. Node 18 or newer, no dependencies. Work
 npx spookling init                 # the intro, then the step-by-step install, for this project
 npx spookling init --scope user    # the same, wired for every project you open in Claude Code
 npx spookling init --cloud | --keys   # skip the first question: build memory in the cloud from your Spookling plan (logs in), or use your own API keys
+npx spookling init --require-signed   # the local server answers only stamped requests (see The local server from a terminal); --no-require-signed turns it off
 npx spookling demo                 # the whole install as you would see it, answered for you; writes nothing
 npx spookling status               # is the server up, what is wired (project and user files), which tagger, and a `cloud` line (see Team memory); exit 0 when all is well
 npx spookling backfill [--since <date>] [--all]   # log turns missing from .memory/ back from the Claude Code transcripts (~/.claude/projects, or $CLAUDE_CONFIG_DIR/projects); this project's, or every project's with --all; no duplicates, so it is safe to repeat; the uploader sends them with the next session stop
 npx spookling uninstall            # remove the hooks and the MCP entry (add --scope user for the user files), keep .memory/
 npx spookling update [--check] [--version x [--force]]   # install the newest version and re-wire hooks and MCP entries (--check: exit 10 if one is available)
 npx spookling restore [<timestamp>] [--yes]   # list the config backups init, update and uninstall made, or put one run's files back (--yes without a terminal)
+npx spookling api <METHOD> <path> [<json> | -] [-o <file>]   # one request to your local memory server: finds its port and stamps the request (- reads the JSON from stdin, -o saves the reply)
+npx spookling export <file>        # save the whole local memory to a .spookling archive (never over an existing file)
+npx spookling import <file>        # restore an archive into an empty memory
+npx spookling reset [--note "<why>"] [--yes]   # start the memory fresh from now; nothing is deleted; asks first
+npx spookling reset --undo         # reverse the last reset
 npx spookling login                # sign in in the browser, pick a default org, offer to upload past sessions; init does not do this
 npx spookling logout               # forget the saved token
 npx spookling whoami               # name and email, the API URL, the default org
@@ -94,7 +100,14 @@ With WSL's mirrored networking (`networkingMode=mirrored` in `%USERPROFILE%\.wsl
    `node \\wsl.localhost\Ubuntu-24.04\home\<you>\src\spookling-memory\bin\spookling-memory.js init --scope user`
    The wizard sees the clone is inside WSL. It copies nothing to Windows and skips `uv sync` (a Windows `.venv` would replace the one WSL runs), wires the hooks to the scripts on the share, and writes the MCP entry as `wsl.exe -d <distro> -- bash -lc "exec uv run --project '<path>' spookling-memory mcp"`, so the MCP tools run inside WSL too.
 
-Windows sessions then log into the WSL project's `.memory/`; the server reads their `C:\...` transcripts through `/mnt/c`. Starting a hook from the share took 1 to 3 seconds per event here. NAT networking (`localhostForwarding`) was not tested.
+Windows sessions then log into the WSL project's `.memory/`; the server reads their `C:\...` transcripts through `/mnt/c`. Starting a hook from the share took 1 to 3 seconds per event here. With NAT networking (the default without that setting, `localhostForwarding` on) the same steps were run once, on Windows 10, and worked: Windows reaches the server through WSL's forwarding of 127.0.0.1. One limit there: Windows and WSL do not share ports, so when a Windows program already holds the server's port number, the Windows hooks' requests (your prompt included) go to that program and not into WSL. It cannot answer as the server, since it cannot stamp its replies, and the status line shows the server as off.
+
+How the Windows side finds that server:
+
+- **Its address file is in the WSL home**, which Windows reaches over the share. Step 2 asks WSL for that home once (`wsl.exe -d <distro> -- sh -c 'printf %s "$HOME"'`) and records it in `%USERPROFILE%\.spookling\wsl.json`. Without that file the Windows hooks find no server.
+- **Alive or left behind.** Windows cannot check a Linux pid. The server confirms its address file once a minute, so the Windows hooks watch whether the file keeps changing, by their own clock only (WSL's clock can run behind after sleep). The same value for more than 2 minutes gets 90 seconds more, once; after that the file is not followed until it changes again. So a server that was killed without removing its file (`kill -9`, a crash) is still followed after it died: until the Windows hooks have seen the same value for more than 2 minutes, and then for 90 seconds from the prompt that noticed it. That was 3 minutes 54 seconds in one run by hand; with a long pause between prompts it is longer on the clock, since only prompts look. Its port gets nothing after that. `wsl --shutdown` was a clean stop in that run: the server removed its file and nothing was followed. What the hooks saw is kept in `%USERPROFILE%\.spookling\wsl-beats.json` (no secret in it); if that file cannot be written, a WSL address file counts as live while it is there.
+- **`--require-signed`** belongs to the `init` that starts the server: give it in step 1, inside WSL.
+- **Run once by hand on a real WSL since the hooks moved to the address file** (Windows 10, NAT networking): both `init`s, `wsl.json`, a prompt, the recall and an MCP tool from Claude Code on Windows, `wsl --shutdown`, and `kill -9` with the heartbeat rule. Not run: mirrored networking with the address file, `--require-signed` with the server in WSL, a PC that sleeps. The automated tests use a second folder in place of the WSL home.
 
 ## Flags
 
@@ -103,7 +116,10 @@ Windows sessions then log into the WSL project's `.memory/`; the server reads th
 - `--scope project` (default) or `--scope user`, for `init` and `uninstall`. See the table below.
 - `--no-ghost` (init) skips the question about the ghost in the Claude Code status line, and leaves the status line alone.
 - `--allow-share` and `--no-allow-share` (init) add or leave out the five share tools in `permissions.allow` without asking. Without either, init asks at a terminal. Use only one of them.
-- `--yes` (share, delete) skips the confirmation. Without a terminal, share and delete refuse unless it is given.
+- `--yes` (share, delete, reset) skips the confirmation. Without a terminal, share, delete and reset refuse unless it is given.
+- `--require-signed` and `--no-require-signed` (init) start the local server so that it answers only requests stamped with its secret, or turn that off again. Off by default. The choice is saved in `~/.spookling/install.json`, and a server already running that way counts too, so later `init` and `update` runs keep it; only `--no-require-signed` turns it off. The setting is applied when the server starts: `init` reports a running server that has the other setting and asks you to stop it first. Use only one of them.
+- `--note "<why>"` (reset) records a reason in the reset ruling. `--undo` (reset) reverses the last reset and asks nothing.
+- `-o <file>` or `--output <file>` (api) saves the reply to a file that does not exist yet; needed when the reply is not text.
 - `--no-anim` skips the animation: the wordmark prints as a still and the ghost's lines print as plain text.
 - `--fast` (demo only) drops the pauses. Without it the demo takes about a minute; any key cuts the current pause short.
 - `--frames N` (demo only) prints N frames from across the intro, one after another, and stops. Useful for checking the drawing without a live terminal.
@@ -151,16 +167,31 @@ Every write is shown before it happens; answer `n` to skip it. Every command it 
 | `~/.spookling-memory/<version>/` (`%LOCALAPPDATA%\spookling-memory\<version>\` on Windows) | `server/` and `hooks/`, copied from the package (a clone's `.venv` and caches stay behind); `uv sync` then makes `server/.venv` there |
 | `.memory/keys.env` | the tagger's key: `OPENROUTER_API_KEY` for Jev or `ANTHROPIC_API_KEY` for Haiku; nothing for Codex. Taken from your environment, or typed at a hidden prompt; never printed. Mode 600 on macOS and Linux; on Windows it has the folder's own access rules. |
 | `.memory/.gitignore` | `keys.env`, `server.pid`, `server.log`, the server's caches `cache.sqlite*` (model replies) and `vectors.sqlite*` (embeddings), and the hooks' `pulse.json*`; missing lines are added to a file you already have |
-| `.memory/server.pid`, `.memory/server.log` | the background server: `uv run --project <server> spookling-memory serve --folder .memory --port 7447 --model <tagger>` |
+| `.memory/server.pid`, `.memory/server.log` | the background server: `uv run --project <server> spookling-memory serve --folder .memory --port 7447 --model <tagger>`, plus `--require-signed` when you chose it. If another program holds 7447 the server takes a free port and says so in `server.log` |
 | `.claude/settings.json` (project) or `~/.claude/settings.json` (user) | three hooks merged in, `PreCompact`, `UserPromptSubmit` and `Stop`, each `{"type": "command", "command": "node", "args": ["<hooks>/<event>.js"]}`, the first two with a `statusMessage` for the spinner; if you said yes to the ghost, `statusLine` (see [The ghost](#the-ghost)) |
-| `.mcp.json` (project) | `mcpServers.spookling-memory`: stdio, `uv run --project <server> spookling-memory mcp`, with `SPOOKLING_MEMORY_URL` in its `env` |
+| `.mcp.json` (project) | `mcpServers.spookling-memory`: stdio, `uv run --project <server> spookling-memory mcp`, with `SPOOKLING_MEMORY_FOLDER` (the memory folder) in its `env`. An entry from an older version carried `SPOOKLING_MEMORY_URL`; `init` and `update` replace it, and nothing reads that variable any more |
 | user MCP list (user scope) | the same entry, added with `claude mcp add-json spookling-memory '<entry>' --scope user`. Claude Code keeps it in `~/.claude.json`, a file it writes itself, so the wizard only reads that file. |
 | `.codex/hooks.json` (Codex, project) or `$CODEX_HOME/hooks.json` (Codex, user; default `~/.codex/hooks.json`) | SessionStart, UserPromptSubmit, PreCompact and Stop hooks merged in; existing hooks stay |
 | `.codex/config.toml` (Codex, project) or `$CODEX_HOME/config.toml` (Codex, user; default `~/.codex/config.toml`) | `[mcp_servers.spookling-memory]` with `command`, `args` and an `[mcp_servers.spookling-memory.env]` table: the same `uv run --project <server> spookling-memory mcp` entry Claude gets, so Codex can call the memory and team tools. User scope runs `codex mcp add` (and `codex mcp remove` first for a stale entry); project scope edits only our own table. Codex reads a project `.codex/config.toml` only for a trusted project. |
 
 It also runs `uv sync` in the server folder. `<server>` and `<hooks>` are the `server/` and `hooks/` folders in `~/.spookling-memory/<version>/`, never the package itself (from Windows through `\\wsl.localhost`, the clone's own, on the share). `CLAUDE_CONFIG_DIR` moves the user files, as it does for Claude Code. On Windows, `~` is `%USERPROFILE%`. Every other key in each file is kept. A file that is not valid JSON is left untouched and reported, never overwritten.
 
-## What Claude Code does with it
+Two more files are not in the table because `init` does not write them in a usual install. The running server writes its address file, `~/.spookling/servers/<id>.json` (its port, its pid and a secret; mode `0600`, removed when it stops). From Windows on a WSL clone, `init` writes `~/.spookling/wsl.json` (where WSL's home is), shown and asked like every other write.
+
+## The local server from a terminal
+
+The hooks, the MCP tools and these commands all reach the local memory server the same way: they read its address file, send one request stamped with the secret in it, and use the reply only when it carries the server's stamp. Format and rules: [server/README.md](https://github.com/Spookling/spookling-memory/blob/main/server/README.md#finding-the-server-and-stamps). The memory they mean is this folder's `.memory/` when it has one, else `~/.memory/`.
+
+- **`spookling api <METHOD> <path> [<json> | -] [-o <file>]`** sends one request and prints the reply: `spookling api GET /v1/stats`, `spookling api POST /v1/retrieve '{"question":"what did we decide about the sync?"}'`. A body must be JSON; `-` reads it from stdin. PowerShell can drop the quotes inside an argument, so pipe it there: `'{"note":"x"}' | spookling api POST /v1/reset -`. Git Bash on Windows turns an argument that starts with `/` into a Windows path, so the route never arrives and only the usage line prints; put `MSYS_NO_PATHCONV=1` in front there: `MSYS_NO_PATHCONV=1 spookling api GET /v1/stats`. A reply that is not 2xx prints `HTTP <status>` and the body and exits 1. A reply that is not text needs `-o`.
+- **`spookling export <file>`** saves the archive (`GET /v1/export`). The file is created readable by you only (mode `0600`) and never replaces an existing file.
+- **`spookling import <file>`** restores an archive into an empty memory (`POST /v1/import`) and prints how many turns and judgements came back.
+- **`spookling reset`** explains what a reset does and asks `Reset? [y/N]`; `--yes` skips the question, and without a terminal it is required. `--note "<why>"` records a reason. **`spookling reset --undo`** reverses the last reset.
+
+When no server can be used, each command says which case it is and exits 1: none is running for this folder; one is named but does not answer; it took the request and did not reply in time; or what answered did not carry the server's stamp, in which case nothing it said is used.
+
+`spookling status` shows the port the server really has, `stamped requests only` when it runs with `--require-signed`, and one `address` line for each of the last three times the server found its address file removed or changed by another program (the server puts its own file back; the details are in `.memory/server.log`). An `address` line counts as a problem, so `status` exits 1 until the server is restarted. In Claude Code and Codex the same finding is shown once, as one line on your next prompt; the model is not shown it.
+
+`curl` against the server still works when it was started without `--require-signed`, on the port its address file names. With `--require-signed`, `curl` gets 401 and these commands are the way in.
 
 Each fact below, with its source, is in [docs/claude-code-facts.md](https://github.com/Spookling/spookling-memory/blob/main/docs/claude-code-facts.md).
 
@@ -258,7 +289,7 @@ Optional, and never part of `init`. The full picture is in the [main README](htt
 
 ## Undo
 
-`npx spookling uninstall` (with `--scope user` for the user files) removes only the Spookling hooks, the ghost's status line (yours comes back) and the `spookling-memory` MCP entry; everything else in those files stays exactly as it was. It also offers to stop the server named in `.memory/server.pid`: a SIGTERM to its process group on macOS and Linux, `taskkill /T /F` on Windows. Your memory in `.memory/` stays, keys included. To remove that too, delete the folder yourself. The server and hooks stay in `~/.spookling-memory/<version>/` (it says so); delete that folder, after uninstall in every project and scope that used it, to remove them.
+`npx spookling uninstall` (with `--scope user` for the user files) removes only the Spookling hooks, the ghost's status line (yours comes back) and the `spookling-memory` MCP entry; everything else in those files stays exactly as it was. It also offers to stop the server named in `.memory/server.pid`: a SIGTERM to its process group on macOS and Linux, `taskkill /T /F` on Windows. A server stopped by force cannot remove its address file in `~/.spookling/servers/`; the hooks see that its pid is gone and ignore the file, and the next server for that folder replaces it. Your memory in `.memory/` stays, keys included. From Windows on a WSL clone, `~/.spookling/wsl.json` and `wsl-beats.json` stay too (it says so); delete them to remove them. To remove that too, delete the folder yourself. The server and hooks stay in `~/.spookling-memory/<version>/` (it says so); delete that folder, after uninstall in every project and scope that used it, to remove them.
 
 On Windows the stop is forced, so the server cannot remove its temporary copy of the log: delete `%TEMP%\spookling-log-*` if you want it gone. On macOS and Linux the server removes it on the way out.
 
@@ -298,8 +329,8 @@ More:
 `init --update` is the non-interactive re-init. It runs the same step functions as `init` with every answer supplied: no cutscene, no prompts, no colour with `NO_COLOR`, fine without a TTY. Where the answers come from:
 
 - **What is wired:** the same files `status` reads: `.claude/settings.json` and `~/.claude/settings.json` (hooks, the ghost's `statusLine`), `.mcp.json`, `~/.claude.json`, the Claude desktop config, Codex `hooks.json` and `config.toml`. User scope is always considered; project scope only for the current folder and only if it is wired. Project installs elsewhere (from `install.json`) are named, not touched.
-- **The choices:** `~/.spookling/install.json` first (harness, scope, project, ghost, tagger, whether the server runs), written atomically with mode `0600` after every successful `init` or `init --update`. Without an entry: the ghost from the status line on disk, the tagger from the running server (`/v1/stats`), else `.memory/keys.env` (`ANTHROPIC_API_KEY` means Haiku), else Jev; the server is started if one is answering or a pid file exists. A key that is in neither your environment nor `keys.env` is not asked for; the step reports it.
-- **The running server:** a pid file whose process is a Spookling server from another version folder (the command line must contain `spookling-memory/<version>/server … serve`) is stopped like `uninstall` does, then started again from the new folder, in the folder it ran from. Any other process is left alone.
+- **The choices:** `~/.spookling/install.json` first (harness, scope, project, ghost, tagger, whether the server runs, whether it takes stamped requests only), written atomically with mode `0600` after every successful `init` or `init --update`. Without an entry: the ghost from the status line on disk, the tagger from the running server (`/v1/stats`), else `.memory/keys.env` (`ANTHROPIC_API_KEY` means Haiku), else Jev; the server is started if one is answering or a pid file exists. A key that is in neither your environment nor `keys.env` is not asked for; the step reports it.
+- **The running server:** a pid file whose process is a Spookling server from another version folder (the command line must contain `spookling-memory/<version>/server … serve`) is stopped like `uninstall` does, then started again from the new folder, in the folder it ran from. Any other process is left alone. A server from before the address file (0.2.8 or older) is not seen by the new hooks until this restart. `update` also finds it by the port it listens on, on Windows too (through PowerShell); there its folder cannot be read, so the update says which pid to stop. A plain `init` that finds such a server asks `Stop it and start <version> in its place?` and stops nothing on a no. A server already running with `--require-signed` keeps it.
 - **Old folders** are never deleted. It ends with the same lines as `status`, without the update notice.
 
 The update notice (`! update   0.2.1 is available. Run spookling update.`, where the version is whatever is newest):
@@ -338,7 +369,8 @@ Run by hand on one PC: WSL2 Ubuntu 24.04 (Node 24.19, uv 0.12.5) and native Wind
 
 - WSL: `npm test` and the server suite; `init`, `status` and `uninstall` in both scopes, in a sandbox home.
 - Windows: `node --test test/hooks.test.js` and the server suite (the `.sh` hooks and a WSL-only path test are skipped there); `init`, `status` and `uninstall` (project scope) in a temp project, with the hooks and MCP entry it wrote driven the way Claude Code drives them, and the server tree gone after uninstall; `init` against the WSL clone through `\\wsl.localhost`.
-- Not run: macOS (no Mac to hand), Claude Code itself firing these hooks (that needs a model call), Windows without mirrored networking.
+- Not run on that PC: macOS (no Mac to hand), Claude Code itself firing these hooks (that needs a model call), Windows without mirrored networking.
+- Run again since callers find the server through its address file, by hand on a second PC (Windows 10 with NAT networking, and WSL2): both suites on both sides; `init`, `status`, `uninstall` and the new commands on Windows while another program held port 7447; Claude Code firing the hooks; the one-server-in-WSL setup from Windows (`wsl.json`, the heartbeat rule). Not run again: the `.sh` hooks on macOS (bash 3.2, BSD tools). The automated tests cover them with stand-ins; the `.sh` hooks run in CI on Linux and macOS.
 
 After the move to one package, on WSL only: `npm test` and the server suite from a fresh clone; `npm pack`, the tarball unpacked, its `server/` and `hooks/` copied out by the wizard's `install()`, `uv sync` there and `serve` answering. CI (`.github/workflows/ci.yml`) runs the same on Linux, macOS and Windows with Node 18, 20 and 24.
 
@@ -366,5 +398,5 @@ The ghost is generated from `brand/logos/ghost-mark.png`, not drawn by hand. Non
 ## Contributing / local development
 
 - Point a login at a local backend: `spookling login --api-url http://127.0.0.1:4000` (or `SPOOKLING_API_URL=http://127.0.0.1:4000` for that login). Plain `http` is accepted for localhost only.
-- `SPOOKLING_INIT_PORT` points the wizard's server probes at another port; the tests use it so they never talk to a real server on 7447.
+- `SPOOKLING_INIT_PORT` is the port the wizard asks `serve` to take instead of 7447; the tests use it. Nothing finds a server by port any more: every caller reads the address file (`hooks/local.cjs`, and `server/spookling_memory/client.py` for the MCP tools).
 - `SPOOKLING_NO_UPDATE_CHECK=1` turns off the update check (`CI` and `node --test` do too).

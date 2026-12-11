@@ -78,7 +78,7 @@ function updateAll({ deleteB = false } = {}) {
   const put = (file, obj) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, typeof obj === 'string' ? obj : JSON.stringify(obj)); };
   const mine = { type: 'command', command: 'echo mine' };
   const claudeSettings = (cloud) => addHooks({ model: 'x', hooks: { Stop: [{ hooks: [mine] }] } }, hookHandlers(oldHooks, undefined, { cloud }));
-  const mcp = () => addMcp({ keep: 1, mcpServers: { other: { command: 'x' } } }, mcpEntry(oldServer, 'http://127.0.0.1:7447'));
+  const mcp = () => addMcp({ keep: 1, mcpServers: { other: { command: 'x' } } }, mcpEntry(oldServer, '/p/.memory'));
   const files = {
     userSettings: join(home, 'claude', 'settings.json'),
     aSettings: join(A, '.claude', 'settings.json'), aMcp: join(A, '.mcp.json'),
@@ -94,7 +94,7 @@ function updateAll({ deleteB = false } = {}) {
   put(files.userRules, rulesCommand() + '\nold line\n'); put(files.aRules, rulesCommand() + '\nold line\n');
   put(files.homeRules, 'my own rules command\n');
   put(files.bHooks, { keep: 2, ...addHooks({}, codexHandlers(oldHooks)) });
-  put(files.bToml, `model = "o"\n\n${codexMcpToml(mcpEntry(oldServer, 'http://127.0.0.1:7447'))}\n[other]\nx = 1\n`);
+  put(files.bToml, `model = "o"\n\n${codexMcpToml(mcpEntry(oldServer, '/p/.memory'))}\n[other]\nx = 1\n`);
   mkdirSync(elsewhere, { recursive: true });
   put(join(home, '.spookling', 'credentials.json'), { token: 'tok', user: { email: 'a@b.c' } });
   put(join(home, '.spookling', 'install.json'), { installs: [

@@ -8,13 +8,18 @@ import json
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="spookling-memory", description="Spookling Memory, the local memory server")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("mcp", help="stdio MCP server; talks to `serve` at SPOOKLING_MEMORY_URL")
+    from .address import PORT
+    sub.add_parser("mcp", help="stdio MCP server; talks to the running `serve`, found through its address file")
     for name, what in (("serve", "run the HTTP API on 127.0.0.1"), ("export", "write a .spookling archive"),
                        ("import", "restore a .spookling archive into an empty folder")):
         s = sub.add_parser(name, help=what)
         s.add_argument("--folder", default=".memory", help="the memory folder (default .memory)")
         if name == "serve":
-            s.add_argument("--port", type=int, default=7447)
+            s.add_argument("--port", type=int, default=PORT, help=f"the port to ask for first (default {PORT}); if it is "
+                                                                   "taken, the server takes a free one")
+            s.add_argument("--require-signed", action="store_true",
+                           help="take only requests that carry this server's stamp, each one once: Spookling's hooks "
+                                "and tools stamp theirs, plain curl gets 401 (default: off)")
             s.add_argument("--model", help="tagger for tagging and the slow path: an OpenRouter model id, or codex for "
                                            "your Codex subscription (default: the adapter's, Haiku 4.5)")
             s.add_argument("--decider", help="decision model for every gate (typesafe/jev-1.14 on OpenRouter): typed "
@@ -27,7 +32,7 @@ def main(argv: list[str] | None = None) -> None:
         from .api import serve as run
         from .subscription import adapter
 
-        run(a.folder, a.port, **adapter(a.model, a.decider, a.decide_threshold))
+        run(a.folder, a.port, require_signed=a.require_signed, **adapter(a.model, a.decider, a.decide_threshold))
     elif a.cmd == "mcp":
         from .mcp import main as run
 

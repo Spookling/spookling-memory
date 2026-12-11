@@ -1,6 +1,6 @@
 // init, status and uninstall; demo is init with dry: the same prompts, answered by a script, nothing written or run.
 import process from 'node:process';
-import http from 'node:http';
+import { createRequire } from 'node:module';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -13,7 +13,7 @@ import { ALLOW_SHARE_QUESTION, forgetAdded, pendingShareRules, recordAdded, adde
 import { stage } from './stage.js';
 import {
   HOOK_FILES, CLOUD_HOOK_FILES, MCP_NAME, isOurs, addHooks, addMcp, addPermissions, claudeDesktopConfigPath, commandsPath, hasPermissions, isOurShareCommand, isOurRulesCommand, removePermissions, shareCommand, rulesCommand, RULES_COMMAND_FILE, SHARE_TOOLS, hookHandlers, mcpEntry, mcpPath, readJson, removeHooks, removeMcp, settingsPath,
-  wiring, wslShare, CODEX_EVENTS, codexHandlers, codexHooksPath, STATUS_FILE, addStatusLine, removeStatusLine, isOurStatus,
+  wiring, wslShare, wslHomeOnShare, CODEX_EVENTS, codexHandlers, codexHooksPath, STATUS_FILE, addStatusLine, removeStatusLine, isOurStatus,
   addCodexMcp, codexConfigPath, codexEntry, codexMcpEntry, codexMcpToml, installVersions, mcpCommand, ourHookCommands, removeCodexMcp,
 } from './hooks.js';
 import { takeShareFailures } from './upload-state.js';
@@ -28,6 +28,8 @@ import { checkToml } from './toml-check.js';
 import { readCache } from './team.js';
 import { liveOrgs } from './share.js';
 
+// the one way to the local memory server, shared with the hooks: found through its address file, believed only with its stamp
+const local = createRequire(import.meta.url)('../../hooks/local.cjs');
 const WIN = process.platform === 'win32';
 const ROOT = fileURLToPath(new URL('../..', import.meta.url)).replace(/[\\/]$/, '');
 export { VERSION };
@@ -37,8 +39,9 @@ export const INSTALL_DIR = SHARE ? ROOT
   : WIN ? join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'spookling-memory', VERSION)
     : join(homedir(), '.spookling-memory', VERSION);
 export const SERVER_DIR = join(INSTALL_DIR, 'server'), HOOKS_DIR = join(INSTALL_DIR, 'hooks');
-// SPOOKLING_INIT_PORT exists for the tests, which must not talk to a real server on 7447
-const PORT = Number(process.env.SPOOKLING_INIT_PORT) || 7447, SERVER_URL = `http://127.0.0.1:${PORT}`, STATS = `${SERVER_URL}/v1/stats`;
+// The port the server is asked to take (it takes a free one when another program holds it, and says which in its address
+// file: nothing here finds a server by port). SPOOKLING_INIT_PORT exists for the tests.
+const PORT = Number(process.env.SPOOKLING_INIT_PORT) || 7447;
 const STEPS = ['Checks', 'Harness', 'Tagger', 'Server', 'Wire harness', 'Smoke test', 'Done'];
 const claudeHookFiles = (cloud) => (cloud ? { ...HOOK_FILES, ...CLOUD_HOOK_FILES } : HOOK_FILES);
 export const DEMO_LABEL = 'demo, nothing is written';
@@ -165,19 +168,17 @@ function commandPath(cmd) {
   return found || cmd;
 }
 
-const stats = (timeout = 1500) => new Promise((res) => {
-  const req = http.get(STATS, { timeout }, (r) => {
-    let body = '';
-    r.setEncoding('utf8');
-    r.on('data', (d) => { body += d; });
-    r.on('end', () => {
-      if (r.statusCode !== 200) return res(null);
-      try { res(JSON.parse(body)); } catch { res({ body: body.slice(0, 80) }); }
-    });
-  });
-  req.on('timeout', () => req.destroy());
-  req.on('error', () => res(null));
-});
+// GET /v1/stats from the memory server of `folder` (else the user's one running server), or null. A program that merely
+// holds the port is never asked, and an answer without the server's stamp is no answer.
+const stats = async (timeout = 1500, { folder, home } = {}) => {
+  const r = await local.call({ folder, home, method: 'GET', route: '/v1/stats', replyMs: timeout });
+  if (!r.up || r.status !== 200) return null;
+  try { return JSON.parse(r.text); } catch { return { body: r.text.slice(0, 80) }; }
+};
+// the memory folder the MCP entry names (see mcpEntry): the one this run set up, when there is one
+const memoryFolder = (ctx) => (ctx.dry || existsSync(ctx.mem) ? ctx.mem : undefined);
+// where the running server listens, for the messages: the port in its address file, else the one it is asked to take
+const portOf = (folder, home) => local.find(folder, home)?.port ?? PORT;
 
 function readPid(project) {
   try {
@@ -436,13 +437,21 @@ function keysFile(text, keys) {
 }
 const envValue = (text, k) => text.match(new RegExp(`^${k}=(.+)$`, 'm'))?.[1]?.trim();
 
+/** What init and update run `uv` with to start the server. Every choice the wizard keeps has to be here, or a
+ *  restart drops it: `signed` is `serve --require-signed` (see signedChoice). */
+export function serveArgs(ctx, serverDir = SERVER_DIR, port = PORT) {
+  const args = ['run', '--project', serverDir, 'spookling-memory', 'serve', '--folder', '.memory', '--port', String(port)];
+  if (ctx.model) args.push('--model', ctx.model);
+  if (ctx.decider) args.push('--decider', ctx.decider);
+  if (ctx.signed) args.push('--require-signed');
+  return args;
+}
+
 function startServer(ctx) {
   const dir = ctx.serverHome || ctx.project; // update restarts a server in the folder it was running from
   mkdirSync(join(dir, '.memory'), { recursive: true });
   const log = openSync(join(dir, '.memory', 'server.log'), 'a');
-  const args = ['run', '--project', SERVER_DIR, 'spookling-memory', 'serve', '--folder', '.memory', '--port', String(PORT)];
-  if (ctx.model) args.push('--model', ctx.model);
-  if (ctx.decider) args.push('--decider', ctx.decider);
+  const args = serveArgs(ctx);
   // detached, so it outlives the wizard; PYTHONUTF8, or Python on Windows reads files as cp1252
   const child = spawn('uv', args, {
     cwd: dir, detached: true, windowsHide: true, stdio: ['ignore', log, log],
@@ -462,7 +471,7 @@ const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e)
 export async function waitForStats(ctx, { probe = stats, pause = sleep, alive = pidAlive } = {}) {
   let d = 250;
   for (let i = 0; i < 8; i++) {
-    const r = await probe(i === 0 ? 1500 : 3000);
+    const r = await probe(i === 0 ? 1500 : 3000, { folder: ctx.mem, home: homeOf(ctx) });
     if (r) return r;
     if (ctx.pid && !alive(ctx.pid)) return null;
     out(paint(C.GREY, '.'));
@@ -474,12 +483,12 @@ export async function waitForStats(ctx, { probe = stats, pause = sleep, alive = 
 
 // Which log to read when the smoke test fails. Only paths that exist are named.
 export function smokeFailure(ctx, home = homedir()) {
-  if (SHARE) return `nothing answered on 127.0.0.1:${PORT}. Start the server in WSL (the command in step 4).`;
+  if (SHARE) return 'no memory server answered. Start the server in WSL (the command in step 4), then run this again.';
   const own = join(ctx.mem, 'server.log');
-  if (ctx.pid) return `nothing answered on 127.0.0.1:${PORT}. Look in ${rel(ctx, existsSync(own) ? own : ctx.mem)}.`;
+  if (ctx.pid) return `the memory server did not answer. Look in ${rel(ctx, existsSync(own) ? own : ctx.mem)}.`;
   const user = join(home, '.memory', 'server.log');
   const where = [own, user].find((f) => existsSync(f));
-  return `nothing answered on 127.0.0.1:${PORT}, a server this run did not start${ctx.reused ? ' (it answered at step 4)' : ''}. `
+  return `no memory server answered, a server this run did not start${ctx.reused ? ' (it answered at step 4)' : ''}. `
     + `${where ? `Its log may be ${rel(ctx, where)}. ` : ''}Run spookling status.`;
 }
 
@@ -495,6 +504,12 @@ function readInstalls(home = homedir()) {
 }
 const installKey = (i) => `${i.harness}|${i.scope}|${i.scope === 'project' ? resolve(i.project || '') : ''}`;
 
+/** Should the server take stamped requests only (serve --require-signed)? `asked`: init's flag this run (true, false,
+ *  or undefined when neither was given). Without a flag it is on when the last init recorded it (`saved`) or the
+ *  answering server already runs that way (`live`): a restart never turns it off by forgetting, only
+ *  `init --no-require-signed` does. */
+export const signedChoice = ({ asked, saved, live } = {}) => (asked !== undefined ? !!asked : !!(saved || live));
+
 // after every successful init: what was chosen, so `update` can ask nothing. Never fails the init.
 function recordInstall(ctx) {
   try {
@@ -505,6 +520,7 @@ function recordInstall(ctx) {
       mode: ctx.mode === 'cloud' ? 'cloud' : 'keys',
       tagger: Math.max(0, TAGGERS.findIndex((t) => t.model === ctx.model)),
       start: ctx.mode === 'cloud' ? false : !!(ctx.pid || ctx.reused || ctx.serverUp),
+      requireSigned: ctx.mode === 'cloud' ? false : !!ctx.signed,
     };
     const rest = readInstalls(home).filter((i) => installKey(i) !== installKey(entry));
     writeFileSecure(installsPath(home), JSON.stringify({ version: VERSION, updatedAt: new Date().toISOString(), installs: [...rest, entry] }, null, 2) + '\n');
@@ -523,10 +539,11 @@ function processCommand(pid, run = spawnSync) {
 const OUR_SERVER = /spookling-memory[\\/]([^\\/\s"']+)[\\/]server\b[\s\S]*\bserve\b/;
 export const serverVersion = (cmd) => OUR_SERVER.exec(String(cmd ?? ''))?.[1] ?? null;
 
-/** The pid listening on 127.0.0.1:port, or null. POSIX only (lsof); Windows relies on the pid file. */
-function portListener(port, run = spawnSync) {
-  if (WIN) return null;
-  const r = run('lsof', ['-nP', `-iTCP:${Number(port)}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8', timeout: 5000 });
+/** The pid listening on 127.0.0.1:port, or null (lsof; PowerShell on Windows). */
+export function portListener(port, run = spawnSync, win = WIN) {
+  const r = win
+    ? run('powershell', ['-NoProfile', '-Command', `(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort ${Number(port)} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess`], { encoding: 'utf8', timeout: 15_000, windowsHide: true })
+    : run('lsof', ['-nP', `-iTCP:${Number(port)}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8', timeout: 5000 });
   const pid = Number(String(r?.stdout || '').trim().split(/\s+/)[0]);
   return r?.status === 0 && pid > 0 ? pid : null;
 }
@@ -542,10 +559,21 @@ function processCwd(pid, run = spawnSync) {
 // A server from an older version folder is stopped, like uninstall does, and the new one is started in the same folder.
 // A pid file that points at anything else is left alone. A server with no pid file, or a stale one (started by hand,
 // or its pid file overwritten), is found by the port it listens on, so an update never keeps an old server answering.
-export async function stopOldServers(ctx) {
-  const a = ctx.auto, home = a.home || homedir();
+// Update does this unasked. A plain init comes here only when no address file led it to a server (one from before
+// address files wrote none, so this version's hooks and tools cannot use it), and asks before it stops anything.
+// a: update's shared state (ctx.auto), which also carries the test doubles; a plain init passes its own or none.
+export async function stopOldServers(ctx, a = ctx.auto || {}) {
+  const home = a.home || homeOf(ctx);
   const dirs = [...new Set([ctx.project, home, ...(a.knownProjects || [])].map((d) => resolve(d)))];
   const stop = async (pid, v, dir) => {
+    if (!ctx.auto) {
+      info(`A memory server from ${v} is running (pid ${pid}), and no address file leads to it, so this version's hooks and tools cannot use it.`);
+      if (!(await (a.ask || confirm)(`   Stop it and start ${VERSION} in its place?`, true))) {
+        await fail(ctx, `the memory server from ${v} (pid ${pid}) is still running and this version cannot reach it: stop it, then run init again`);
+        return false;
+      }
+      ctx.replacing = true; // the answer above was the yes to starting the new one
+    }
     info(`stopping the memory server from ${v} (pid ${pid})`);
     if (!(a.stop || stopServer)(pid)) { warn(`could not stop pid ${pid}`); await fail(ctx, `the old server (pid ${pid}) is still running`); return false; }
     const gone = () => !(a.alive || pidAlive)(pid);
@@ -570,7 +598,7 @@ export async function stopOldServers(ctx) {
   const v = serverVersion((a.ps || processCommand)(pid));
   if (!v || v === VERSION) return; // not ours, or already current: left alone
   const dir = (a.cwd || processCwd)(pid);
-  if (!dir) { warn(`the memory server on 127.0.0.1:${PORT} is from ${v} (pid ${pid}), and its folder could not be read`); await fail(ctx, `stop pid ${pid}, then run spookling update again`); return; }
+  if (!dir) { warn(`the memory server on 127.0.0.1:${PORT} is from ${v} (pid ${pid}), and its folder could not be read`); await fail(ctx, `stop pid ${pid}, then run ${ctx.auto ? 'spookling update' : 'init'} again`); return; }
   await stop(pid, v, resolve(dir));
 }
 
@@ -579,7 +607,7 @@ export async function stopOldServers(ctx) {
  * server choices come from install.json when it has them, else from what is on disk and answering.
  */
 export async function detectInstall({ project = process.cwd(), home = homedir(), probe = stats } = {}) {
-  const saved = readInstalls(home), live = await probe(1500).catch(() => null);
+  const saved = readInstalls(home), live = await probe(1500, { folder: join(project, '.memory'), home }).catch(() => null);
   const found = [], skipped = [], seen = new Set();
   const fromKeys = (dir) => { try { const t = readFileSync(join(dir, '.memory', 'keys.env'), 'utf8'); return /^ANTHROPIC_API_KEY=./m.test(t) ? 1 : /^OPENROUTER_API_KEY=./m.test(t) ? 0 : null; } catch { return null; } };
   // Is something of ours wired for this harness, scope and folder? The same files status reads; an unreadable one is status's to report.
@@ -606,6 +634,7 @@ export async function detectInstall({ project = process.cwd(), home = homedir(),
       harness, scope, project: dir, tagger, mode: s?.mode === 'cloud' ? 'cloud' : 'keys',
       ghost: harness === 'claude' ? (s?.ghost ?? w.ghost) : null,
       start: s?.start ?? (!!live || !!readPid(dir)),
+      requireSigned: !!(s?.requireSigned || live?.require_signed),
     });
     return true;
   };
@@ -666,7 +695,7 @@ export async function initUpdate({ project = process.cwd(), home = homedir(), pr
   let code = 0;
   for (const t of targets) {
     out(`\n   ${paint(C.GHOST, `${t.harness === 'claude' ? 'Claude Code' : 'Codex'}, ${t.scope} scope`)}${t.scope === 'project' ? paint(C.GREY, `  ${t.project}`) : ''}\n`);
-    Object.assign(shared, { harness: t.harness, tagger: t.tagger, mode: t.mode, ghost: t.ghost !== false, start: t.start });
+    Object.assign(shared, { harness: t.harness, tagger: t.tagger, mode: t.mode, ghost: t.ghost !== false, start: t.start, requireSigned: t.requireSigned });
     const ctx = { ...newCtx(t.project, t.scope), ghost: true, auto: shared, run, ...(cloud && { cloud }) };
     const st = { live: false, close() {} };
     code = Math.max(code, await steps(ctx, { anim: false, st }));
@@ -686,10 +715,10 @@ export async function initUpdate({ project = process.cwd(), home = homedir(), pr
   return code;
 }
 
-export async function init({ anim = true, project = process.cwd(), scope = 'project', dry = false, fast = false, ghost = true, allowShare, mode, home, login } = {}) {
+export async function init({ anim = true, project = process.cwd(), scope = 'project', dry = false, fast = false, ghost = true, allowShare, requireSigned, mode, home, login } = {}) {
   const label = dry ? DEMO_LABEL : '';
   await play({ anim: anim && !fast, keep: fits(anim), label });
-  const ctx = { ...newCtx(project, scope), ghost, allowShare, ...(mode && { mode }), ...(home && { home }), ...(login && { login }) };
+  const ctx = { ...newCtx(project, scope), ghost, allowShare, ...(requireSigned !== undefined && { requireSigned }), ...(mode && { mode }), ...(home && { home }), ...(login && { login }) };
   const demo = dry ? demoInput(fast) : null;
   const st = stage({ anim, label, hold: fast ? 0 : 1200 });
   Object.assign(ctx, { dry, say: st.say, beat: demo?.beat ?? ctx.beat });
@@ -823,6 +852,19 @@ export async function stepTagger(ctx) {
   }
 }
 
+// The server inside WSL writes its address file into the WSL home. Windows callers reach it over the share, so they
+// need to know where that home is: ask WSL once and record it (hooks/local.cjs reads the file).
+async function recordWslHome(ctx, ask = spawnSync) {
+  const file = local.awayFile(homeOf(ctx));
+  const r = ctx.dry ? { status: 0, stdout: '/home/you' }
+    : ask('wsl.exe', ['-d', SHARE.distro, '--', 'sh', '-c', 'printf %s "$HOME"'], { encoding: 'utf8', timeout: 15_000, windowsHide: true });
+  const home = r.status === 0 ? wslHomeOnShare(ROOT, String(r.stdout || '').trim()) : null;
+  if (!home) return fail(ctx, `could not ask WSL (${SHARE.distro}) for its home folder, so Windows sessions cannot find the server there: run init again once wsl.exe works`);
+  const content = JSON.stringify({ v: 1, distro: SHARE.distro, home }, null, 2) + '\n';
+  try { if (readFileSync(file, 'utf8') === content) return ok(`${rel(ctx, file)} already names the WSL home`); } catch { /* not written yet */ }
+  return write(ctx, file, content, { what: 'where the server inside WSL keeps its address file' });
+}
+
 // Copy the server out, uv sync, and start (or find) the server.
 async function stepServer(ctx) {
   await step(ctx, 4);
@@ -830,6 +872,9 @@ async function stepServer(ctx) {
     info(`The server folder is inside WSL (${SHARE.distro}), so the server runs there. In WSL, from your project:`);
     info(`  node '${SHARE.path.replace(/\/server$/, '')}/bin/spookling-memory.js' init`);
     info('No uv sync from Windows: it would build a Windows .venv over the one WSL uses.');
+    info('Windows sessions find that server through its address file in the WSL home:');
+    await recordWslHome(ctx);
+    if (ctx.requireSigned !== undefined) info('--require-signed is for the init that starts the server: give it to init inside WSL.');
     ctx.skipped.push('the server install (it runs in WSL)');
   } else if (!existsSync(join(ROOT, 'server', 'pyproject.toml'))) {
     warn(`No memory server found at ${join(ROOT, 'server')}.`);
@@ -853,23 +898,40 @@ async function stepServer(ctx) {
     } else {
       if (!ctx.dry) ok('server installed');
       if (ctx.auto) await stopOldServers(ctx);
-      const up = ctx.mode !== 'cloud' && !ctx.dry && (await stats() || await stats(3000)); // a busy server can miss one probe
+      const at = { folder: ctx.mem, home: homeOf(ctx) };
+      const up = ctx.mode !== 'cloud' && !ctx.dry && (await stats(1500, at) || await stats(3000, at)); // a busy server can miss one probe
+      // nothing answered: a server from an older version may still hold this folder (its lock) or the usual port
+      const before = ctx.problems.length;
+      if (!ctx.auto && !ctx.dry && !up && ctx.mode !== 'cloud') await stopOldServers(ctx);
+      const stuck = ctx.problems.length > before;
+      // stamped requests only? This run's flag, else what the last init recorded or the answering server does (the demo reads no record)
+      const recorded = ctx.auto ? ctx.auto.requireSigned
+        : !ctx.dry && readInstalls(homeOf(ctx)).find((i) => installKey(i) === installKey({ harness: ctx.harness, scope: ctx.scope, project: ctx.project }))?.requireSigned;
+      ctx.signed = ctx.mode !== 'cloud' && signedChoice({ asked: ctx.requireSigned, saved: recorded, live: up?.require_signed });
+      if (ctx.requireSigned && ctx.mode === 'cloud') info('--require-signed does nothing in cloud mode: no local memory server is started.');
       if (ctx.mode === 'cloud') info('Cloud mode: no local memory server is started. The MCP tools and hooks ask Spookling, and say nothing if it is down.');
       else if (up?.tagger && up.tagger.model !== ctx.model) {
         const p = readPid(ctx.project);
-        warn(`a server already answers on 127.0.0.1:${PORT}, tagging with ${taggerText(up.tagger)}.`);
+        warn(`a server already answers on 127.0.0.1:${portOf(at.folder, at.home)}, tagging with ${taggerText(up.tagger)}.`);
         info(`Stop it${p?.alive ? ` (pid ${p.pid})` : ''}, then run init again to switch the tagger.`);
         await fail(ctx, 'the running server has another tagger');
+      } else if (up && !!up.require_signed !== ctx.signed) {
+        // the setting is read once, when the server starts: a running one keeps the one it has
+        const p = readPid(ctx.project);
+        warn(`a server already answers on 127.0.0.1:${portOf(at.folder, at.home)}, and it ${up.require_signed ? 'takes stamped requests only' : 'also takes requests without a stamp'}.`);
+        info(`Stop it${p?.alive ? ` (pid ${p.pid})` : ''}, then run ${ctx.auto ? 'spookling update' : `init ${ctx.signed ? '--require-signed' : '--no-require-signed'}`} again: the setting is applied when the server starts.`);
+        await fail(ctx, ctx.signed ? 'the running server does not require stamps yet' : 'the running server still requires stamps');
       } else if (ctx.mode === 'cloud') { /* said above */ }
-      else if (up) { ctx.reused = true; ok(`a server already answers on 127.0.0.1:${PORT}`); }
-      else if (await yes(ctx, '   Start it in the background? (pid in .memory/server.pid, log in .memory/server.log)', true, ctx.auto?.start)) {
+      else if (up) { ctx.reused = true; ok(`a server already answers on 127.0.0.1:${portOf(at.folder, at.home)}${ctx.signed ? ' (stamped requests only)' : ''}`); }
+      else if (stuck) { /* stopOldServers said which server, and what to do */ }
+      else if (ctx.replacing || await yes(ctx, '   Start it in the background? (pid in .memory/server.pid, log in .memory/server.log)', true, ctx.auto?.start)) {
         if (ctx.dry) {
           info('demo: not started');
           ctx.written.push(['memory server', `127.0.0.1:${PORT}`]);
         } else {
           ctx.pid = startServer(ctx);
           if (ctx.pid) {
-            ok(`started, pid ${ctx.pid}`);
+            ok(`started, pid ${ctx.pid}${ctx.signed ? ', stamped requests only' : ''}`);
             ctx.written.push(['memory server', `127.0.0.1:${PORT}, pid ${ctx.pid}`]);
           } else { warn('could not start uv'); await fail(ctx, 'server did not start'); }
         }
@@ -891,7 +953,7 @@ async function stepWire(ctx) {
       preview: `${hooksJson(handlers)}\n  merged in; existing hooks stay`,
       same: `${rel(ctx, sp)} already has the hooks`,
     });
-    await codexMcp(ctx, mcpEntry(SERVER_DIR, SERVER_URL));
+    await codexMcp(ctx, mcpEntry(SERVER_DIR, memoryFolder(ctx)));
     info('Open /hooks in Codex and review/trust the Spookling hooks before they can run.');
     info('The ghost appears in hook activity; ready/active messages follow successful server checks or recall.');
   }
@@ -904,7 +966,7 @@ async function stepWire(ctx) {
     }
     const withSession = ctx.mode === 'cloud' || hadSessionStart;
     const handlers = hookHandlers(HOOKS_DIR, undefined, { cloud: withSession }), hooksAt = ctx.dry ? join(ROOT, 'hooks') : HOOKS_DIR; // the demo copies nothing
-    for (const f of [...new Set(Object.values(claudeHookFiles(withSession))), 'cloud.cjs', 'pulse.js', STATUS_FILE]) {
+    for (const f of [...new Set(Object.values(claudeHookFiles(withSession))), 'cloud.cjs', 'local.cjs', 'pulse.js', STATUS_FILE]) {
       if (!existsSync(join(hooksAt, f))) {
         warn(`${join(hooksAt, f)} is missing; Claude Code will report it on each event.`);
         await fail(ctx, `hook script ${f} missing`);
@@ -923,8 +985,8 @@ async function stepWire(ctx) {
     });
     ctx.ghostOn = !!ghost;
     if (!ghost) info('No ghost in the status line. npx spookling init again adds it.');
-    const entry = mcpEntry(SERVER_DIR, SERVER_URL);
-    const desktopEntry = mcpEntry(SERVER_DIR, SERVER_URL, commandPath('uv'));
+    const entry = mcpEntry(SERVER_DIR, memoryFolder(ctx));
+    const desktopEntry = mcpEntry(SERVER_DIR, memoryFolder(ctx), commandPath('uv'));
     if (scope === 'project') {
       await mergeFile(ctx, mcpPath(project), (c) => addMcp(c, entry), {
         what: `MCP server ${MCP_NAME}`,
@@ -1023,7 +1085,7 @@ async function smokeCloud(ctx) {
 export async function stepSmoke(ctx) {
   await step(ctx, 6);
   if (ctx.mode === 'cloud') return smokeCloud(ctx);
-  out(`   ${paint(C.GREY, `GET ${STATS} `)}`);
+  out(`   ${paint(C.GREY, 'GET /v1/stats ')}`);
   let res;
   if (ctx.dry) {
     for (let i = 0; i < 3; i++) { await ctx.beat(500); out(paint(C.GREY, '.')); }
@@ -1035,6 +1097,11 @@ export async function stepSmoke(ctx) {
   if (res) {
     ok(`the server answered: ${short(JSON.stringify(res))}`);
     if (ctx.dry) info('demo: a sample reply');
+    const port = ctx.dry ? PORT : portOf(ctx.mem, homeOf(ctx));
+    if (port !== PORT) {
+      info(`it listens on 127.0.0.1:${port}, not ${PORT} (taken, or it was started elsewhere). The hooks and tools find it through its address file.`);
+      for (const w of ctx.written) if (w[0] === 'memory server') w[1] = w[1].replace(`:${PORT}`, `:${port}`);
+    }
   } else {
     warn(`${smokeFailure(ctx)}`);
     await fail(ctx, 'smoke test failed');
@@ -1229,15 +1296,20 @@ export async function status(project = process.cwd(), get = stats, home = homedi
   const ctx = newCtx(project);
   out(`${paint(C.GHOST, 'Spookling Memory', true)}  ${paint(C.GREY, project)}\n`);
   const cloudOn = installedMode({ cwd: project, home }) === 'cloud';
-  const s = cloudOn ? await get() : await get() || await get(3000), p = readPid(project); // one slow probe is not "down"
+  const at = { folder: join(project, '.memory'), home };
+  const s = cloudOn ? await get(1500, at) : await get(1500, at) || await get(3000, at), p = readPid(project); // one slow probe is not "down"
   if (cloudOn) {
     const c = readCredentials({ home });
     line('mode', c.token ? `cloud, logged in as ${c.user?.email || c.user?.name || c.user?.id || 'saved login'}, org ${c.defaultOrgName || 'none chosen (spookling login picks one)'}`
       : 'cloud, not logged in (run spookling login)', !!c.token);
   }
-  line('server', s ? `up on 127.0.0.1:${PORT}${p?.alive ? `, pid ${p.pid}` : ''}`
+  line('server', s ? `up on 127.0.0.1:${portOf(at.folder, home)}${p?.alive ? `, pid ${p.pid}` : ''}${s.require_signed ? ', stamped requests only' : ''}`
     : cloudOn ? 'not running (cloud mode does not need it)'
       : `down${p && !p.alive ? ` (stale .memory/server.pid: pid ${p.pid} is not running)` : ''}`, !!s || cloudOn);
+  // what the server found when it looked at its own address file (server/spookling_memory/address.py, Watch)
+  for (const a of Array.isArray(s?.address_alerts) ? s.address_alerts.slice(-3) : []) {
+    line('address', `${a.at}: ${a.what}. The server put its own file back; details in .memory/server.log`, false);
+  }
   const { refs, hookRefs, track } = refTracker();
   const { where, events } = scanClaude({ project, home, ctx, line, track });
   const hookFiles = claudeHookFiles(cloudOn), nHooks = Object.keys(hookFiles).length;
@@ -1350,6 +1422,7 @@ export async function uninstall(project = process.cwd(), { scope = 'project', ha
   for (const prob of ctx.problems) warn(prob);
   if (ctx.run?.label()) info(ctx.run.label());
   if (!SHARE && existsSync(INSTALL_DIR)) info(`The server and hooks stay in ${rel(ctx, INSTALL_DIR)}; delete that folder to remove them too.`);
+  if (SHARE && existsSync(local.awayFile(homeOf(ctx)))) info(`${rel(ctx, local.awayFile(homeOf(ctx)))} (where WSL's home is) and ${rel(ctx, local.beatsFile(homeOf(ctx)))} beside it stay; delete them to remove them too.`);
   if (installedMode({ cwd: project, home: homeOf(ctx) }) === 'cloud') info('Cloud mode: your login stays (spookling logout signs out); your cloud memory is not touched.');
   out(`\n   Your memory stays in .memory/. Run ${paint(C.GHOST, `npx spookling init${scope === 'user' ? ' --scope user' : ''}`)} to wire it back.\n`);
   return ctx.problems.length ? 1 : 0;

@@ -2,19 +2,19 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
-import http from 'node:http';
 import { homedir } from 'node:os';
 import path, { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { tmpHome } from './helpers.mjs';
+import { memoryServer, tmpHome } from './helpers.mjs';
 import { addHooks, removeHooks, codexHandlers, codexHooksPath, CODEX_EVENTS } from '../src/hooks.js';
 import { hooksJson } from '../src/wizard.js';
 
 const plain = (m) => m.split('\n').map((l) => l.replace(/\x1b\[[0-9;]*m/g, '').trim());
 const hook = fileURLToPath(new URL('../../hooks/spookling-codex.cjs', import.meta.url));
 const handlers = codexHandlers('/opt/spookling-memory/hooks', path.posix);
-const run = (command, url, input, env = {}) => new Promise((resolve, reject) => {
-  const child = spawn(command, { shell: true, env: { ...process.env, SPOOKLING_MEMORY_URL: url, ...env } });
+// home: where the hook looks for the server's address file (and for a login): never the real one
+const run = (command, home, input, env = {}) => new Promise((resolve, reject) => {
+  const child = spawn(command, { shell: true, env: { ...process.env, HOME: home, USERPROFILE: home, ...env } });
   let out = '', err = '';
   child.stdout.on('data', (d) => { out += d; });
   child.stderr.on('data', (d) => { err += d; });
@@ -55,26 +55,24 @@ test('Codex shell commands quote paths; Windows uses a quoted native path', () =
 test('real Codex command: health, recall, capture and compaction reuse the HTTP API with truthful ghost output', async () => {
   const dir = join(tmpHome('spk-codex-'), (process.platform === 'win32' ? "spookling's space" : "spookling's $pace `literal`"), 'hooks');
   mkdirSync(dir, { recursive: true });
-  for (const f of ['spookling-codex.cjs', 'ghost.js', 'pulse.js']) copyFileSync(join(dirname(hook), f), join(dir, f));
+  for (const f of ['spookling-codex.cjs', 'ghost.js', 'pulse.js', 'local.cjs']) copyFileSync(join(dirname(hook), f), join(dir, f));
   const hs = codexHandlers(dir), seen = [];
   let pulseHeader = JSON.stringify({ facts: 1, rules: 1, events: 0, chats: 0, chars: 22, cap: 10000 });
   let code = 200, response;
-  const srv = http.createServer((req, res) => {
-    let body = '';
-    req.on('data', (d) => { body += d; });
-    req.on('end', () => {
-      seen.push({ url: req.url, method: req.method, body: body && JSON.parse(body) });
-      res.writeHead(code, { 'content-type': 'application/json', ...(req.url.endsWith('user-prompt-submit') && pulseHeader ? { 'x-spookling-pulse': pulseHeader } : {}) });
-      res.end(response ?? JSON.stringify(req.url === '/v1/stats'
+  const home = tmpHome('spk-codex-home-'); // the hook's home: the server's address file is here
+  mkdirSync(join(home, '.memory'));
+  const srv = await memoryServer({ home, folder: join(home, '.memory'), reply: (req, body) => {
+    seen.push({ url: req.url, method: req.method, body: body && JSON.parse(body) });
+    return {
+      status: code, pulse: req.url.endsWith('user-prompt-submit') && pulseHeader,
+      body: response ?? (req.url === '/v1/stats'
         ? { n_events: 12, n_facts: 4, n_rules: 1, folder: '/project/.memory', tagger: { model: 'stub' } }
-        : req.url.endsWith('user-prompt-submit') ? { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: 'Remember metric units.' } } : {}));
-    });
-  });
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  const url = `http://127.0.0.1:${srv.address().port}`;
+        : req.url.endsWith('user-prompt-submit') ? { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: 'Remember metric units.' } } : {}),
+    };
+  } });
   const input = (ev) => ({ hook_event_name: ev, session_id: 's', prompt: 'What units?', transcript_path: '/chat.jsonl' });
   try {
-    const start = await run(hs.SessionStart.command, url, input('SessionStart'));
+    const start = await run(hs.SessionStart.command, home, input('SessionStart'));
     assert.equal(start.code, 0, start.err);
     const card = plain(JSON.parse(start.out).systemMessage);
     assert.equal(card[0], 'spookling ready · local server connected');
@@ -82,41 +80,45 @@ test('real Codex command: health, recall, capture and compaction reuse the HTTP 
       assert.ok(card.some((l) => l.endsWith(words)), `${words} in ${JSON.stringify(card)}`);
     }
     assert.ok(card.length > 8, 'the ghost under the words');
-    const recall = JSON.parse((await run(hs.UserPromptSubmit.command, url, input('UserPromptSubmit'))).out);
+    const recall = JSON.parse((await run(hs.UserPromptSubmit.command, home, input('UserPromptSubmit'))).out);
     assert.equal(recall.hookSpecificOutput.additionalContext, 'Remember metric units.');
     const said = plain(recall.systemMessage);
     assert.equal(said[0], 'spookling active · 1 fact and 1 rule recalled', 'the counts the server sent');
     assert.ok(said.some((l) => l.endsWith('≈22 of the 10k characters of room')));
-    for (const ev of ['Stop', 'PreCompact']) assert.deepEqual(await run(hs[ev].command, url, input(ev)), { code: 0, out: '', err: '' });
+    for (const ev of ['Stop', 'PreCompact']) assert.deepEqual(await run(hs[ev].command, home, input(ev)), { code: 0, out: '', err: '' });
     assert.deepEqual(seen.map((r) => [r.method, r.url]), [
       ['GET', '/v1/stats'], ['POST', '/v1/hook/user-prompt-submit'], ['POST', '/v1/hook/stop'], ['POST', '/v1/hook/pre-compact'],
     ]);
     assert.ok(seen.slice(1).every((r) => r.body.harness === 'codex' && r.body.session_id === 's'));
+    pulseHeader = JSON.stringify({ facts: 1, rules: 1, events: 0, chats: 0, chars: 22, cap: 10000, alert: 'Spookling Memory: its address file was removed.' });
+    const warned = plain(JSON.parse((await run(hs.UserPromptSubmit.command, home, input('UserPromptSubmit'))).out).systemMessage);
+    assert.equal(warned[0], 'spookling active · 1 fact and 1 rule recalled');
+    assert.equal(warned.at(-1), '! Spookling Memory: its address file was removed.', 'the server\'s word about its address file, under the rest');
     response = '{}';
     pulseHeader = null;
-    const empty = JSON.parse((await run(hs.UserPromptSubmit.command, url, input('UserPromptSubmit'))).out).systemMessage;
+    const empty = JSON.parse((await run(hs.UserPromptSubmit.command, home, input('UserPromptSubmit'))).out).systemMessage;
     assert.deepEqual(plain(empty), ['spookling active · recall ran: nothing on record for this prompt'], 'one line, no ghost');
-    assert.match(JSON.parse((await run(hs.SessionStart.command, url, input('SessionStart'))).out).systemMessage, /unavailable/);
+    assert.match(JSON.parse((await run(hs.SessionStart.command, home, input('SessionStart'))).out).systemMessage, /unavailable/);
     for (const failure of [503, 404]) {
       code = failure;
-      const result = await run(hs.UserPromptSubmit.command, url, input('UserPromptSubmit'));
+      const result = await run(hs.UserPromptSubmit.command, home, input('UserPromptSubmit'));
       assert.equal(result.code, 0);
       assert.match(JSON.parse(result.out).systemMessage, /unavailable/);
       assert.doesNotMatch(result.out, /ready|active|decision/);
-      assert.equal((await run(hs.Stop.command, url, input('Stop'))).out, '');
+      assert.equal((await run(hs.Stop.command, home, input('Stop'))).out, '');
     }
     code = 200;
     for (const bad of ['not json', '[]', 'null', '{"detail":"wrong response"}']) {
       response = bad;
-      assert.match(JSON.parse((await run(hs.UserPromptSubmit.command, url, input('UserPromptSubmit'))).out).systemMessage, /unavailable/);
+      assert.match(JSON.parse((await run(hs.UserPromptSubmit.command, home, input('UserPromptSubmit'))).out).systemMessage, /unavailable/);
     }
     const count = seen.length;
-    assert.equal((await run(hs.UserPromptSubmit.command, url, { hook_event_name: 'UserPromptSubmit', prompt: '' })).out, '');
-    assert.equal((await run(hs.Stop.command, url, 'not json')).out, '');
-    assert.equal((await run(hs.SessionStart.command, url, input('SessionStart'), { SPOOKLING_TAGGING: '1' })).out, '');
+    assert.equal((await run(hs.UserPromptSubmit.command, home, { hook_event_name: 'UserPromptSubmit', prompt: '' })).out, '');
+    assert.equal((await run(hs.Stop.command, home, 'not json')).out, '');
+    assert.equal((await run(hs.SessionStart.command, home, input('SessionStart'), { SPOOKLING_TAGGING: '1' })).out, '');
     assert.equal(seen.length, count, 'tagger calls and invalid input never contact the server');
-  } finally { await new Promise((r) => srv.close(r)); }
-  const offline = await run(hs.SessionStart.command, url, input('SessionStart'));
+  } finally { await srv.close(); }
+  const offline = await run(hs.SessionStart.command, home, input('SessionStart'));
   assert.equal(offline.code, 0);
   assert.match(JSON.parse(offline.out).systemMessage, /unavailable/);
 });

@@ -2,10 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import http from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { tmpHome } from './helpers.mjs';
+import { memoryServer, tmpHome } from './helpers.mjs';
 import { MIN_RUNS, KEEP_RUNS, createRun, encodeName, listRuns, pruneBackups, readManifest } from '../src/backup.js';
 import { checkToml } from '../src/toml-check.js';
 import { TAGGERS } from '../src/wizard.js';
@@ -115,14 +114,14 @@ async function sandbox(args, { home = tmp('spk-sb-'), project = tmp('spk-sbp-'),
     mkdirSync(dirname(p), { recursive: true });
     writeFileSync(p, typeof body === 'string' ? body : JSON.stringify(body, null, 2));
   }
-  const server = http.createServer((req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ n_events: 0, tagger: { model: TAGGERS[0].model, via: 'openrouter' } })); });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  // the local memory server as the wizard finds it: an address file in this home, stamped replies
+  const server = await memoryServer({ home, folder: join(project, '.memory'), reply: () => ({ body: { n_events: 0, tagger: { model: TAGGERS[0].model, via: 'openrouter' } } }) });
   try {
     return await new Promise((resolve) => {
       const child = spawn(process.execPath, [BIN, ...args], {
         cwd: project,
         env: { PATH: `${join(home, 'bin')}:${process.env.PATH}`, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, '.config'), NO_COLOR: '1',
-          SPOOKLING_INIT_PORT: String(server.address().port), OPENROUTER_API_KEY: 'sk-or-test', SPOOKLING_NO_UPDATE_CHECK: '1' },
+          SPOOKLING_INIT_PORT: String(server.port), OPENROUTER_API_KEY: 'sk-or-test', SPOOKLING_NO_UPDATE_CHECK: '1' },
       });
       let stdout = '', stderr = '';
       child.stdout.on('data', (d) => { stdout += d; });
@@ -130,7 +129,7 @@ async function sandbox(args, { home = tmp('spk-sb-'), project = tmp('spk-sbp-'),
       child.on('close', (status) => resolve({ status, stdout, stderr, home, project }));
       child.stdin.end(input);
     });
-  } finally { server.close(); }
+  } finally { await server.close(); }
 }
 
 const THEIRS = {
@@ -204,7 +203,7 @@ test('a Codex config.toml that is not valid TOML is refused and left as it was; 
       import { codexMcp } from ${JSON.stringify(wizard)};
       import { mcpEntry } from ${JSON.stringify(hooks)};
       const ctx = { project: ${JSON.stringify(home)}, scope: 'user', dry: false, written: [], skipped: [], problems: [], say: async () => {}, beat: async () => {}, auto: { home: ${JSON.stringify(home)} } };
-      await codexMcp(ctx, mcpEntry('/h/.spookling-memory/0.2.0/server', 'http://127.0.0.1:7447'));
+      await codexMcp(ctx, mcpEntry('/h/.spookling-memory/0.2.0/server', '/p/.memory'));
       console.log('PROBLEMS ' + JSON.stringify(ctx.problems));
       console.log(ctx.run?.label() ?? 'no backup');
     `;

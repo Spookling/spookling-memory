@@ -19,6 +19,7 @@ import { deleteAllSessions, deleteSession, formatDelete } from './delete.js';
 import { currentSession, setProjectAutoShare, setSessionShare, shareStatus, webUrl } from './share.js';
 import { shareTarget } from './team.js';
 import { rulesCommand, rulesSlash } from './rules.js';
+import { localCommand } from './local.js';
 
 const HELP = `Spookling Memory
 
@@ -27,6 +28,12 @@ const HELP = `Spookling Memory
   spookling restore [<timestamp>] [--yes]   list the backups init, update and uninstall made, or restore one run (--yes without a terminal)
   spookling demo            the whole install as you would see it, answered for you; writes nothing
   spookling backfill [--since <date>] [--all]   log turns the memory is missing from your Claude Code transcripts (idempotent; this project, or every project with --all)
+  spookling api <METHOD> <path> [<json> | -] [-o <file>]   one request to your local memory server, as curl did before: finds its port
+                            and stamps the request (- reads the JSON from stdin; -o saves the reply). Example: spookling api GET /v1/stats
+  spookling export <file>   save the whole local memory to a .spookling archive
+  spookling import <file>   restore an archive into an empty memory
+  spookling reset [--note "<why>"] [--yes]   start the memory fresh from now; nothing is deleted (asks first)
+  spookling reset --undo    reverse the last reset
   spookling status          is the server up, which harness is wired (project and user files)
   spookling uninstall       remove the hooks and MCP entry, keep .memory/
   spookling help            this list (also -h, --help)
@@ -64,6 +71,9 @@ const HELP = `Spookling Memory
   --no-ghost        init: do not ask to put the ghost in the Claude Code status line
   --allow-share     init: let Claude share sessions when you ask (adds the share tools to permissions.allow; each share is still confirmed)
   --no-allow-share  init: do not add them (without either flag, init asks at a terminal and skips it otherwise)
+  --require-signed  init: the local memory server takes only requests stamped with its secret (the hooks, the tools and
+                    spookling api stamp theirs; plain curl gets 401). Kept by later init and update runs
+  --no-require-signed  init: turn that off again
   --no-anim         skip the animation (also skipped when NO_COLOR is set or output is not a terminal)
   --fast            demo only: no pauses (any key also skips the current one)
   --frames N        demo only: print N frames from across the intro, one after another, and stop
@@ -273,7 +283,10 @@ async function route(args, deps) {
     case 'init': {
       if (args.includes('--allow-share') && args.includes('--no-allow-share')) usage('use --allow-share or --no-allow-share, not both');
       const allowShare = args.includes('--allow-share') ? true : args.includes('--no-allow-share') ? false : undefined;
-      return args.includes('--update') ? fns.initUpdate({ project: cwd, home, allowShare }) : fns.init({ anim, scope, project: folder, ghost, allowShare, ...(args.includes('--cloud') && { mode: 'cloud' }), ...(args.includes('--keys') && { mode: 'keys' }) });
+      if (args.includes('--require-signed') && args.includes('--no-require-signed')) usage('use --require-signed or --no-require-signed, not both');
+      // absent: as the last init left it (see signedChoice in wizard.js); update reads the same record
+      const signed = args.includes('--require-signed') ? { requireSigned: true } : args.includes('--no-require-signed') ? { requireSigned: false } : {};
+      return args.includes('--update') ? fns.initUpdate({ project: cwd, home, allowShare }) : fns.init({ anim, scope, project: folder, ghost, allowShare, ...signed, ...(args.includes('--cloud') && { mode: 'cloud' }), ...(args.includes('--keys') && { mode: 'keys' }) });
     }
     case 'demo': {
       const n = flag(args, 'frames', 'takes a number');
@@ -325,6 +338,10 @@ async function route(args, deps) {
       const r = await fns.backfill({ project, home, env, since, all: args.includes('--all') });
       return r.error ? 1 : 0;
     }
+    case 'api': case 'export': case 'import': case 'reset':
+      return localCommand(cmd, args, { cwd, home, usage, readStdin: deps.readStdin || readStdin, ask: deps.ask || readLine,
+        tty: deps.tty ?? !!(process.stdin.isTTY && process.stdout.isTTY),
+        ...(deps.write && { write: deps.write }), ...(deps.error && { error: deps.error }), ...(deps.call && { call: deps.call }) });
     case 'status': return fns.status(existsSync(join(cwd, '.memory')) || !existsSync(join(home, '.memory')) || installedMode({ cwd, home }) === 'cloud' ? cwd : home, undefined, undefined, { liveOrgs: true });
     case 'uninstall': return fns.uninstall(folder, { scope, harness });
     case 'help': process.stdout.write(HELP); return 0;

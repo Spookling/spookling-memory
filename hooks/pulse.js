@@ -3,8 +3,10 @@ const { existsSync, readFileSync, renameSync, writeFileSync } = require('node:fs
 const { homedir } = require('node:os');
 const { join } = require('node:path');
 
+// the memory folder a hook in this project means: the project's .memory, else ~/.memory
+const folder = (project) => [project, homedir()].filter(Boolean).map((d) => join(d, '.memory')).find((d) => existsSync(d));
 const where = (project) => {
-  const dir = [project, homedir()].filter(Boolean).map((d) => join(d, '.memory')).find((d) => existsSync(d));
+  const dir = folder(project);
   return dir && join(dir, 'pulse.json');
 };
 
@@ -19,6 +21,7 @@ exports.write = (p, fields) => {
 };
 
 exports.where = where;
+exports.folder = folder;
 
 exports.read = (project) => { try { return JSON.parse(readFileSync(where(project), 'utf8')); } catch { return null; } };
 

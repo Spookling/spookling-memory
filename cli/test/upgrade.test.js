@@ -22,7 +22,7 @@ function statusIn({ hooksVersion, mcpVersion, linkVersion, install = false }) {
   if (hooksVersion) {
     put(join(home, 'claude', 'settings.json'), JSON.stringify(addHooks({}, hookHandlers(join(dir(hooksVersion), 'hooks')))));
   }
-  if (mcpVersion) put(join(home, 'claude', '.claude.json'), JSON.stringify(addMcp({}, mcpEntry(join(dir(mcpVersion), 'server'), 'http://127.0.0.1:7447'))));
+  if (mcpVersion) put(join(home, 'claude', '.claude.json'), JSON.stringify(addMcp({}, mcpEntry(join(dir(mcpVersion), 'server'), '/p/.memory'))));
   if (linkVersion) put(join(home, '.local', 'bin', 'spookling'), `#!/bin/sh\nexec node '${join(dir(linkVersion), 'bin', 'spookling-memory.js')}' "$@"\n`);
   mkdirSync(project, { recursive: true });
   const script = `
