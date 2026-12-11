@@ -47,13 +47,14 @@ class SpooklingMemory(Memory):
                  events: bool = True, event_tagger="rule", activation: bool = True, activation_cap: int = 10,
                  event_cap: int = 40, timeline: bool = True, stem: bool = True, since_range: bool = True,
                  invariant: bool = True, time: bool = True, decider: str | None = None, decide_threshold: float = 0.8,
-                 class_threshold: float = 0.6, class_confidence: float = 0.5):
+                 class_threshold: float = 0.6, class_confidence: float = 0.5, note: bool = False):
         index = {True: "always", False: "never"}.get(index, index) if isinstance(index, bool) else index  # the CLI coerces on/off to bool
         if index not in ("undated", "always", "never"):
             raise ValueError(f"index must be undated, always or never, not {index!r}")
         self.model, self.k, self.budget, self.per_key, self.tau = model, k, budget, per_key, tau
         self.neighbours, self.session_cap = neighbours, session_cap
         self.aggregate, self.agg_k, self.agg_budget, self.agg_trim, self.guide = aggregate, agg_k, agg_budget, agg_trim, guide
+        self.note = note  # recalled text says it is a record, not instructions (recall.NOTE); the server turns it on
         self.sleep_every = "session" if str(sleep_every).strip() == "session" else int(str(sleep_every).split()[0])
         self.full_every, self.index_mode, self.index_cap = full_every, index, index_cap
         self.triage = triage if triage is not None else ModelTriage(model)
@@ -113,7 +114,8 @@ class SpooklingMemory(Memory):
                 "timeline": self.timeline, "stem": self.stem, "since_range": self.since_range, "invariant": self.invariant,
                 "time": self.time} | ({"decider": self.decider.model, "decider_version": self.decider.version,
                                        "decide_threshold": self.decider.threshold, "class_threshold": self.decider.class_threshold,
-                                       "class_confidence": self.decider.class_confidence} if self.decider else {})
+                                       "class_confidence": self.decider.class_confidence} if self.decider else {}) \
+            | ({"note": True} if self.note else {})  # off: memory-bench's config is as before
 
     def reset(self) -> None:
         if getattr(self, "log", None) is not None:  # a reset releases the stores it replaces

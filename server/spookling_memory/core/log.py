@@ -37,6 +37,11 @@ def event_hash(agent: str, session_id: str, turn_index: int, role: str, ts: str,
     return hashlib.sha256(json.dumps([agent, session_id, turn_index, role, ts, text], ensure_ascii=False).encode()).hexdigest()
 
 
+def decision_line(d: dict) -> str:
+    """A decision as the one line it is stored and written as."""
+    return json.dumps(d, ensure_ascii=False, sort_keys=True)
+
+
 class Log:
     def __init__(self, src: "Log | None" = None):
         # a fork is an in-memory snapshot, so many forks hold no files
@@ -79,7 +84,7 @@ class Log:
     def decide(self, d: dict) -> dict:
         """Write a decision before anything acts on it. Idempotent by decision_id."""
         self.db.execute("INSERT OR IGNORE INTO decisions (decision_id, event_hash, body) VALUES (?, ?, ?)",
-                        (d["id"], d["source"], json.dumps(d, ensure_ascii=False, sort_keys=True)))
+                        (d["id"], d["source"], decision_line(d)))
         self.decisions.append(d)
         return d
 
@@ -94,7 +99,7 @@ class Log:
     def lines(self, start: tuple[int, int] = (0, 0)) -> tuple[list[str], list[str]]:
         """As JSON lines from `start` on: what dump() writes and store_bytes counts."""
         log = [json.dumps(asdict(e), ensure_ascii=False) for e in self.events[start[0]:]]
-        return log, [json.dumps(d, ensure_ascii=False, sort_keys=True) for d in self.decisions[start[1]:]]
+        return log, [decision_line(d) for d in self.decisions[start[1]:]]
 
     def dump(self, out: Path) -> None:
         log, dec = self.lines()

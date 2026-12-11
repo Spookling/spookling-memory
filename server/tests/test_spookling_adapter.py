@@ -1293,3 +1293,43 @@ def test_texts_with_counts_exactly_like_a_substring_scan():
     texts = ["Met Ann at Annual Day", "ann", "A B", "Wells Fargo Center and Wells", "]x^", ""]
     names = ["Ann", "Annual Day", "A", "Wells", "Wells Fargo Center", "]", "^", "B", "Zed"]
     assert ex.texts_with(names, texts) == {n: sum(1 for t in texts if n in t) for n in names}
+
+
+def test_the_record_note_is_off_by_default_and_heads_the_recalled_block_when_on():
+    """The server turns `note` on (Store); off, memory-bench's contexts and config stay as they were."""
+    from spookling_memory.core.recall import NOTE
+
+    q, said = "What play did I see at the community theater?", "I went to a play at the community theater last week."
+    m = SpooklingMemory(triage=Stub({}))
+    chat(m, "s1", "2023-05-01T10:00:00Z", said, "Sounds fun.")
+    assert m.note is False and NOTE not in m.context(q, "A", NOW) and "note" not in m.config()
+    n = SpooklingMemory(triage=Stub({}), note=True)
+    chat(n, "s1", "2023-05-01T10:00:00Z", said, "Sounds fun.")
+    ctx = n.context(q, "A", NOW)
+    assert re.search(r"<recalled-data [^>]*>\n" + re.escape(NOTE) + "\n", ctx) and said in ctx
+    assert ctx.count(NOTE) == 1 and n.config()["note"] is True and n.fork().note is True
+    assert NOTE not in n.context("Which moon of Neptune has geysers?", "A", NOW)  # nothing recalled, no note
+
+
+def test_the_record_note_heads_the_ladders_and_the_selfchecks_blocks_too(monkeypatch):
+    """Every <recalled-data> block a follow-up sends carries the note too, not only the first answer's."""
+    from spookling_memory.core.recall import NOTE
+
+    def fake(model, messages, **p):
+        sys_ = messages[0]["content"]
+        if "check a draft answer" in sys_:
+            return _Reply(json.dumps({"add": [], "drop": [re.search(r"\[u(\d+)\] lights", messages[-1]["content"]).group(1)]}))
+        if "bears on the question" in sys_:
+            return _Reply(mr_reply(messages))
+        return _Reply('{"queries": []}')
+    monkeypatch.setattr(triage_mod, "call", fake)
+    m = mr_store(mapreduce=False, note=True)
+    sent = []
+    for q in ("What did I cook in Paris?", "How much have I spent on bike gear in total?"):
+        f = m.fork()
+        f.context(q, "A", NOW)
+        sent += [x for x in (f.followup(q, "A", NOW, "I don't know", step) for step in range(1, 4)) if x]
+    sent.append(f.followup(q, "A", NOW, "You spent $160 [u1].", 9))
+    assert {label for _, label in sent} >= {"rung2", "rung3", "selfcheck"}
+    for ctx, label in sent:
+        assert ctx.startswith("<recalled-data ") and ctx.split("\n")[1] == NOTE, label

@@ -1,0 +1,108 @@
+[
+  {
+    "name": "request: a prompt hook",
+    "kind": "request",
+    "secret": "9f3c1b7ae2d04586a1c3e5f708192a3b4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1",
+    "method": "POST",
+    "target": "/v1/hook/user-prompt-submit",
+    "nonce": "0123456789abcdef0123456789abcdef",
+    "time": "1796558400",
+    "body": "{\"session_id\":\"s1\",\"prompt\":\"what car do I drive?\"}",
+    "proof": "ab78e6caab57e91d4f26f194827e21b82da1095a645275cadfe9d911bea04727"
+  },
+  {
+    "name": "request: GET with an empty body",
+    "kind": "request",
+    "secret": "9f3c1b7ae2d04586a1c3e5f708192a3b4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1",
+    "method": "GET",
+    "target": "/v1/stats",
+    "nonce": "ffffffffffffffffffffffffffffffff",
+    "time": "1796558401",
+    "body": "",
+    "proof": "274a6809e61e291e9315c6654e8ee118880a34b1e3e1908527d90e6f93ab59ba"
+  },
+  {
+    "name": "request: the method is upper-cased",
+    "kind": "request",
+    "secret": "9f3c1b7ae2d04586a1c3e5f708192a3b4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1",
+    "method": "post",
+    "target": "/v1/reset/undo",
+    "nonce": "0123456789abcdef0123456789abcdef",
+    "time": "1796558402",
+    "body": "{}",
+    "proof": "186d3d102837fd42692b0737215052f59b5075b8ae598b1c34bee65086ca9e54"
+  },
+  {
+    "name": "request: a query string is part of the target",
+    "kind": "request",
+    "secret": "0000000000000000000000000000000000000000000000000000000000000000",
+    "method": "GET",
+    "target": "/v1/stats?x=1",
+    "nonce": "0123456789abcdef0123456789abcdef",
+    "time": "0",
+    "body": "",
+    "proof": "c3923c225846109e6003fe9a0f405161c336be967daf7c0d75b148c6018cdb1d"
+  },
+  {
+    "name": "request: non-ASCII body, as UTF-8 bytes",
+    "kind": "request",
+    "secret": "9f3c1b7ae2d04586a1c3e5f708192a3b4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1",
+    "method": "POST",
+    "target": "/v1/retrieve",
+    "nonce": "ffffffffffffffffffffffffffffffff",
+    "time": "1796558403",
+    "body": "{\"prompt\":\"café — 東京 👻\"}",
+    "proof": "3081fa66f958059d5954276948a12120edbca753b2074836f2e220f8b6aac8ec"
+  },
+  {
+    "name": "reply: recall with a pulse header",
+    "kind": "reply",
+    "secret": "9f3c1b7ae2d04586a1c3e5f708192a3b4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1",
+    "nonce": "0123456789abcdef0123456789abcdef",
+    "status": 200,
+    "pulse": "{\"facts\":3,\"rules\":1,\"events\":0,\"chats\":0,\"chars\":31,\"cap\":10000}",
+    "body": "{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"<recalled-data>…</recalled-data>\"}}",
+    "proof": "e74d24b63766b49bcc4c9192ad24fbf6c0ff1e183bbd9d0918153b00a39fae44"
+  },
+  {
+    "name": "reply: empty JSON, no pulse",
+    "kind": "reply",
+    "secret": "9f3c1b7ae2d04586a1c3e5f708192a3b4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1",
+    "nonce": "ffffffffffffffffffffffffffffffff",
+    "status": 200,
+    "pulse": "",
+    "body": "{}",
+    "proof": "a95f1d86ef6c88ed06a14e8d23b4ed8a312c6c05f28196bb81a274e590fa910d"
+  },
+  {
+    "name": "reply: still opening (503)",
+    "kind": "reply",
+    "secret": "9f3c1b7ae2d04586a1c3e5f708192a3b4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1",
+    "nonce": "0123456789abcdef0123456789abcdef",
+    "status": 503,
+    "pulse": "",
+    "body": "{\"detail\":\"still opening\"}",
+    "proof": "0f03a991f2f8aa6bcfc6b8177060a86d9f0f50cfa1cd14f9a9902897373e4630"
+  },
+  {
+    "name": "reply: an empty body",
+    "kind": "reply",
+    "secret": "0000000000000000000000000000000000000000000000000000000000000000",
+    "nonce": "0123456789abcdef0123456789abcdef",
+    "status": 204,
+    "pulse": "",
+    "body": "",
+    "proof": "a2c88cda0684217892543660c5045150769978a844cc974cd44a600088777a3a"
+  },
+  {
+    "name": "request: key bytes that pad to %, NUL, a newline and a backslash; a body ending in newlines",
+    "kind": "request",
+    "secret": "1379365c6a3c56001379365c6a3c56001379365c6a3c56001379365c6a3c5600",
+    "method": "POST",
+    "target": "/v1/hook/stop",
+    "nonce": "0123456789abcdef0123456789abcdef",
+    "time": "1796558404",
+    "body": "{\"prompt\":\"hi\"}\n\n",
+    "proof": "54a8ba85f7dfba418ef33b57e1b145237987712feee1a2daa8c9249e734f892a"
+  }
+]

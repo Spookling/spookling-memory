@@ -736,7 +736,7 @@ test('team tools answer from the cache when refresh fails', async () => {
 });
 
 test('hooks do not pull the team feed or inject colleague sessions', () => {
-  const files = ['stop.js', 'user-prompt-submit.js', 'pre-compact.js', 'pulse.js', 'status-line.js'];
+  const files = ['stop.js', 'user-prompt-submit.js', 'pre-compact.js', 'local.cjs', 'pulse.js', 'status-line.js'];
   const text = files.map((name) => readFileSync(fileURLToPath(new URL(`../../hooks/${name}`, import.meta.url)), 'utf8')).join('\n');
   assert.doesNotMatch(text, /team_session|team-feed|\/memory\/orgs/);
 });

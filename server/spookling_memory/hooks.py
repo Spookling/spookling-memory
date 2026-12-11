@@ -9,6 +9,7 @@ import string
 from pathlib import Path
 
 from .core.recall import ABSTAIN
+from .signing import PULSE  # noqa: F401  (the header's name lives with the stamp that covers it; hooks.PULSE as before)
 from .store import jsonl
 
 EVENTS = ("user-prompt-submit", "pre-compact", "stop")
@@ -17,7 +18,6 @@ OURS = re.compile(r"<(invariant|recalled-data|memory-index|kept-before-compactio
 COMMAND = ("<command-", "<local-command-")  # slash-command wrappers and their output
 MNT = Path("/mnt")  # WSL's default automount root
 TURN_CAP = 30000  # the backend takes 32,000 characters a turn (MAX_TURN_TEXT); the client sends at most TURN_CAP + 2 (" …") of them
-PULSE = "x-spookling-pulse"  # a hook call's counts as JSON, for the status line; the body stays what Claude Code reads
 LOG = logging.getLogger("uvicorn.error")  # uvicorn's, so it lands in .memory/server.log
 
 # a wrapper is any closed <x-y> or <x_y> block: Claude Code's and our own

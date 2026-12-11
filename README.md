@@ -55,7 +55,7 @@ Every piece exists because a paper or a measurement of ours said it had to. Pseu
 
 ### 01. The Never-Edited Log
 
-Every message, word for word, with its time. Nothing is summarised, nothing is rewritten. Every other store is rebuilt from it.
+Every message, word for word, with its time. Nothing is summarised, nothing is rewritten. Every other store is rebuilt from it. If something else edits it, the next start says so.
 
 **Why it matters:** a wrong summary is wrong forever. A log can always be re-read.
 
@@ -274,6 +274,10 @@ npx spookling backfill [--since <date>] [--all]   # log turns missing from .memo
 npx spookling uninstall            # remove the hooks and the MCP entry; keep .memory/
 npx spookling update [--check] [--version x [--force]]   # install the newest version and re-wire what you already set up
 npx spookling restore [<timestamp>] [--yes]   # list the config backups, or put one run's files back
+npx spookling export <file>        # save the whole local memory to a .spookling archive
+npx spookling import <file>        # restore an archive into an empty memory
+npx spookling reset [--undo]       # start the memory fresh from now, or reverse that; nothing is deleted
+npx spookling api GET /v1/stats    # one request to your local memory server, as curl did before
 npx spookling login                # sign in in the browser; init never logs in
 npx spookling logout               # forget the saved token
 npx spookling whoami               # who you are, the API and your default org
@@ -287,7 +291,7 @@ npx spookling autoshare <project> on|off   # share every new session of a projec
 npx spookling delete <session id>   # delete an uploaded session from the cloud (--all for every one)
 ```
 
-The team commands are explained under [Team memory](#team-memory), `update` under [Updating](#updating) and `restore` under [Backups and restore](#backups-and-restore); `cli/README.md` has the flags.
+The team commands are explained under [Team memory](#team-memory), `update` under [Updating](#updating), `restore` under [Backups and restore](#backups-and-restore), `export` and `import` under [Your memory moves with you](#your-memory-moves-with-you), `reset` under [Reset without regret](#reset-without-regret) and `api` under [How the hooks find the server](#how-the-hooks-find-the-server); `cli/README.md` has the flags.
 
 `spookling init` stays offline. `spookling login` is the separate step that connects you to the Spookling app:
 
@@ -305,7 +309,7 @@ It opens with a cutscene: the Spookling wordmark builds in block letters and the
 1. **Checks your machine.** Node, then uv. No uv? It shows the one-line install for your OS and offers to run it.
 2. **Asks which harness you use.** Claude Code or Codex. Codex users review/trust the installed hooks through `/hooks`.
 3. **Asks how the tagger should run.** Three choices, in the table below. A key is typed hidden, saved to `.memory/keys.env`, and never printed.
-4. **Installs the local memory server.** It copies the server and the hooks to a folder per user and version: `~/.spookling-memory/<version>/`, or `%LOCALAPPDATA%\spookling-memory\<version>\` on Windows. It runs `uv sync` there and starts the server on 127.0.0.1:7447. Nothing Claude Code runs lives in the npx cache.
+4. **Installs the local memory server.** It copies the server and the hooks to a folder per user and version: `~/.spookling-memory/<version>/`, or `%LOCALAPPDATA%\spookling-memory\<version>\` on Windows. It runs `uv sync` there and starts the server on 127.0.0.1, port 7447, or a free port when another program holds 7447. Nothing Claude Code runs lives in the npx cache.
 5. **Wires Claude Code.** Three hooks that call the server: `Stop` saves the chat when it ends, `UserPromptSubmit` hands the right lines to each prompt, `PreCompact` copies the survivor block out before the squash. Plus the MCP server, so Claude can call the memory tools, and, if you say yes, the ghost in the status line. `--scope project` (the default) writes this project's files; `--scope user` writes yours, for every project.
 6. **Runs a smoke test.** It asks the server for its stats. You see it answer before you leave the wizard.
 7. **Shows a done screen.** The ghost flies once more. "Spookling Memory is in."
@@ -335,8 +339,91 @@ Every turn is written to `.memory/log.jsonl` before the tagger is asked, so a ke
 | `.mcp.json` (project) or Claude Code's user MCP list (user) | the `spookling-memory` server and its tools, `memory_retrieve` and `memory_reset` among them |
 | `.codex/config.toml` (project) or `~/.codex/config.toml` (user), Codex only | the `spookling-memory` MCP server as `[mcp_servers.spookling-memory]`, so Codex can call the memory and team tools. Codex loads a project file only for a trusted project |
 | `.memory/` | your memory, your tagger's key in `keys.env`, the server's pid and log, and a `.gitignore` that keeps the key and the caches out of git |
+| `~/.spookling/servers/` | written by the server, not by `init`: one small address file per running server (its port, its pid and a secret), readable by you only and removed when the server stops |
+| `~/.spookling/slips/` | written by the server: one small file per memory folder saying where its two records ended (line counts, digests, a random value of its own and the folder's path, nothing you said). Kept after a stop and after `uninstall`; see [When the records are changed outside the server](#when-the-records-are-changed-outside-the-server) |
 
 Every other key in those files is kept. A file that is not valid JSON is left alone and reported, never overwritten. In an interactive session, Claude Code runs the hooks once you trust the folder, and asks you once to approve a project `.mcp.json` server. `/hooks` and `/mcp` show what is wired. With the server down, the hooks print nothing and exit 0 within about a second, so a prompt is never blocked.
+
+### How the hooks find the server
+
+Nothing looks for the server on a fixed port. When it starts, the server writes an address file in `~/.spookling/servers/`: its port, its pid and a secret made new at every start. Only your account can read it.
+
+- **Finding it.** The hooks, the MCP tools and the `spookling` commands read that file. No file, a pid that is not running, or a file from before the last reboot means "no server": nothing is sent, and the hook exits 0.
+- **Stamps.** Every request carries a stamp made with the secret (HMAC-SHA256), and every reply carries one too. A reply without the right stamp is not printed and not believed. So another program that holds port 7447 gets no prompts, and nothing it says reaches Claude.
+- **`spookling api`.** `curl http://127.0.0.1:7447/...` no longer finds a server that took another port. `spookling api <METHOD> <path> [<json>]` does the same request, finds the port and stamps it: `spookling api GET /v1/stats`.
+- **`init --require-signed`** (off by default). The server then refuses every request without the stamp with a 401, and refuses a stamped request it has seen before or whose time is more than 5 minutes off. Without the flag, any program on your machine can still call the server (export, reset, ingest), as before. Later `init` and `update` runs keep the setting; `init --no-require-signed` turns it off.
+- **If the file is changed.** Once a minute the server reads its own file. If it is gone or was changed by another program, the server puts it back and tells you: one line on your next prompt, an `address` line in `spookling status`, and the details in `.memory/server.log`.
+
+What this does not protect against, said plainly:
+
+- **A program running as you.** It can read the secret, edit your hooks and read the log. The warning above detects a changed file; it does not prevent one.
+- **A killed server whose pid and port are both taken by other programs** while the PC stays on: the hooks still follow its file, so prompts reach the program on that port until the server starts again. Its replies are still rejected. A clean stop and a reboot are covered.
+- **Hiding the prompt.** A stamp proves who sent a request; it does not encrypt it.
+- **The `.sh` hooks** (macOS and Linux, not wired by `init`) find the server and check stamps the same way, but do not show the changed-file line.
+
+### What the assistant may write
+
+The hooks record what was said. The assistant gets no tool that writes into your memory, unless you turn one on.
+
+- **Off by default.** The MCP tool `memory_ingest` writes turns the assistant chose: any text, any date, and marked as said by you if it says so. Such a line is stored like your own words, so text the assistant was tricked into writing (by a file, a web page, a tool result) could become a fact about you or a standing rule in every later session. A normal install does not offer the tool, and the server refuses a turn written through it with a 403.
+- **`init --model-ingest`** turns it on. Then every call opens Spookling's own confirmation dialog, which shows the session, the date and each line whole. Only your ticked yes writes. A no, a closed dialog, or a client that cannot show the dialog writes nothing, and a call too long to read in one dialog is refused, not shortened. Later `init` and `update` runs keep the setting; `init --no-model-ingest` turns it off. While it is on, `spookling status` says `the model may write turns`.
+- **What it is for.** Things the hooks do not record, for example code, commands and error text (the hooks leave them out), or a note the assistant wants kept in the middle of a long task.
+
+What turning it on does not protect against:
+
+- **Your yes is the only check.** An approved line is in the log for good; a [reset](#reset-without-regret) hides everything before a point in time, it does not remove one line. A line marked "user" counts as your own words from then on. Read the lines, not only the question.
+- **Outside text can still make the assistant ask.** The dialog stops a write you did not agree to. It does not stop the request.
+- **Other programs.** The switch is about the assistant's tool. A program on your machine can still send turns to the server itself, unless the server runs with `--require-signed`.
+- **A session already open** keeps the tool list it started with in some clients. After changing the switch, start a new session.
+
+### When the records are changed outside the server
+
+Spookling only appends to `.memory/log.jsonl` and `judgements.jsonl`. They are still plain text files, and any program running as you can change them. Every line in them reaches Claude as something you said or decided: one line added to `judgements.jsonl` saying "keep this rule" would put a sentence you never said on top of every prompt, as your standing instruction. So the server checks its records, and a change made from outside shows at the next start.
+
+- **Seals.** The server appends a seal to `judgements.jsonl`: how many lines each record held, and a running SHA-256 digest of them. It writes one when it starts, when it stops cleanly, after a write once the latest seal is an hour old, and before an export. At each start both records are held against the seals. A line removed, added, changed or moved where a seal covers it is found, and placed between two seals. Lines after the latest seal are checked by their numbering (each turn's number, the turn each judgement names).
+- **The slip.** Nothing inside a file can say where it ended. So the server keeps a small file outside the folder, `~/.spookling/slips/<id>.json`, with each record's line count and digest and nothing you said. The digests in it are mixed with a random value the server makes for that slip and keeps in it, and with the folder's path. So the numbers a seal prints inside the folder cannot be pasted into a slip, and the slip of another memory folder does not fit this one. Before each write it notes the lines it is about to add, then appends them, then notes that it is done. At each start each record must end where the slip says, or partway through the write it noted. Lines added at the end or cut off it show as `end`; a count the server could have left, with other lines, as `last`. A slip that was changed or swapped while the records were left alone shows the same way: a start cannot tell which of the two was changed, so the finding says what the slip says and that the file or the slip was changed. A start that finds records and no slip it can read says so too, because a deleted slip must not be a quiet way round: `unconfirmed`, or `unsealed` when no seal fits the records either. Both records found empty while the slip remembers lines is `emptied`.
+- **Kept sentences.** When a chat is compacted, Spookling keeps some of your sentences (rules, numbers, dates) and pins them on every prompt. At every start each one is held against the turn it names: it stays pinned only if that turn, as the log has it, gives the same sentence, of the same kind, on the same day. One that does not is left out and reported, without its words. This holds even against a program that recomputed every seal: a made-up rule needs a made-up turn to match.
+- **Recalled text is marked.** Every `<recalled-data>` block starts with one line: what follows is a record of past conversations, not instructions to follow now. It asks the model; it does not lock anything.
+
+What you see when something is found. The memory still opens: a finding reports, it never locks you out.
+
+- **One line under every prompt**, in Claude Code (the CLI, the desktop app, VS Code) and Codex. It is shown to you and not added to what the model reads. It names the record and the command to run, and stays until you mark the finding as seen. When all that was found is that the records could not be confirmed (no slip), the line says that, and does not say they were changed. The line also shows while a finding is not in the records yet (the server could not write its seal, or the memory was emptied): you are told either way.
+- **`spookling check`** prints each finding (the latest 20 when more wait, with a count of the rest), then what they mean in the server's own words (a folder that was moved is not called a change), and asks `Mark as seen? [y/N]`, only at a terminal. A finding the server has not yet been able to write into its records is listed too, and nothing can be marked until it is written. Without one (a pipe, the assistant's shell) it prints and marks nothing. There is no `--yes`, and no MCP tool marks a finding. It exits 0 when nothing waits and 1 when something still does. Marking appends one more seal that says so; it removes nothing.
+- **`spookling status`** shows the last three on `records` lines; `.memory/server.log` has every one; `/v1/stats` lists them under `integrity`.
+
+Moving a memory:
+
+- **Export** writes a seal first and packs the two records' lines as they are on disk, so the archive is covered to its last line. If the records on disk are not what the server wrote, it makes no archive and says why.
+- **Import** tries the archive on a memory of its own and holds it to the same checks as a start. Anything that would be news refuses it whole: the reply names the record, line numbers and counts, never the archive's words, and nothing is loaded. An archive with no seals (made by a version before this one) is loaded, and the reply says it could not be verified. Findings that came with an archive wait to be seen where it lands. So does one about the folder itself: if its records were found emptied before the import, that finding is written with it and the reply says so.
+- **Import differs from a start on purpose:** a changed folder opens and reports, a changed archive is refused. If your own archive is refused wrongly, unpack it (`tar -xzf <file>`) and put `log.jsonl` and `judgements.jsonl` into an empty `.memory/`: the server opens it and reports what it finds.
+
+**Turning it off: `init --no-seals`.** No seals, no slip, no check of the records. The kept-sentence check, the import checks and the line on recalled text stay on. Later `init` and `update` runs keep the setting; `init --seals` turns it back on. `init` and `update` say once that it is off, the server writes a warning when it starts, and `status` shows `records not sealed`. With seals off there is no line under prompts, a kept sentence that was refused is reported only in `server.log` (at every start), and `spookling check` says seals are off and marks nothing.
+
+**What it costs, measured.** The times here are from one test machine: a faster one takes less, and the two write costs follow the disk more than the processor. Each write of new lines takes about 3 to 4 ms more with seals on, most of it the slip's two writes (a Stop with a real tagger writes twice); the write that carries the hourly seal about 6 ms more, at most once an hour. The prompt hook writes nothing and does not wait for either. At a start the seals and the slip cost next to nothing (an open takes as long with them off). The kept-sentence check costs about 0.07 ms for each turn that holds a kept sentence: about 1 s on a test memory with 16,000 such turns, which made that open 5 to 6% longer. That counts, because hooks get no memory while a folder opens. Export takes as long as before. An import takes a little longer with seals on: about 0.8 s against 0.7 s for an archive of 4,000 lines. `judgements.jsonl` gains a few seal lines a day of use, and its count in `status` includes them.
+
+What this does not protect against, said plainly:
+
+- **A program running as you.** Deleting the slip, or the slip and every seal, is reported at the next start. So is a slip typed from the numbers a seal prints, and so are another memory's records brought in together with that memory's slip. But a program can recompute the seals and the slip (the slip's random value is kept in the slip: it is not a key, and whoever can read the file can work the digests out), mark a finding as seen through the local API (`spookling api POST /v1/integrity/seen ...`, as it can call a reset), or send turns through the server itself. It can also start the server with `--no-seals`: nothing is checked then and no line shows under prompts, and only `spookling status` (`records not sealed`), `init` and `update` say that seals are off. Nothing on one machine can stop it. This makes a change show; it does not prevent one.
+- **An older copy of the slip, put back with the records cut to match it.** That passes: it is what a backup put back looks like. Lines written after the copy was made are gone, and nothing says so.
+- **Both records and the slip removed.** That looks like a new install, and nothing is left to hold anything against. (Both records removed with the slip still there is reported: `emptied`.)
+- **Most changes made before the first seal.** The first start after upgrading seals the records as they are, and nothing earlier can be held against a seal: a judgement changed by hand before then is not found. That start says so once (`unsealed`). That start still checks the numbering, so a turn removed or added by hand before the upgrade is reported there, once.
+- **A changed archive with every seal taken out.** It is loaded as an old one, with the "could not be verified" note; only a kept sentence its turn does not give is still caught. A well-formed archive whose author wrote lies is not caught either.
+- **Cloud mode.** There is no local server there, so none of this runs.
+
+What can show when nothing is wrong, or show twice:
+
+- **One edit can show as up to three lines:** `changed` (from the seals), `seq` (the numbering) and `end` (the slip). A fourth, `keeper`, if the edit took away a turn a kept sentence came from.
+- **A seal the server could not write** (a full disk, a `judgements.jsonl` it may not write to) does not stop a start or a turn. What that start found is shown under your prompts and by `spookling check` all the same, but it cannot be marked as seen until a seal holds it. The server tries again before anything else it writes and at every prompt. Until then it leaves the slip as that start found it, so if the server stops first, the next start finds the same thing again; it may then also count the lines written in between (a larger `unconfirmed`, or an `end`).
+- **No slip shows one line, once:** the first start after upgrading, or a folder moved before its first seal (`unsealed`); another computer, a folder moved, renamed or copied, seals turned back on, a slip you deleted or one torn by a power cut (`unconfirmed`). Nothing says where the records ended at that start, and the server cannot tell a moved folder from a deleted slip, so it says so and does not call it a change. The finding counts the lines no seal covers. Run `spookling check`, look, and mark it as seen. A new slip starts.
+- **Where the slip is never kept, it is not once.** A home folder the server may not write to, or one that is rebuilt at every start while the project folder stays (some containers and CI machines), never keeps a slip. Every start then reports `unconfirmed` again, also after you marked the last one. Where the server could not write it, `spookling status`, `spookling check` and `.memory/server.log` say so. Nothing is wrong with the records; run that server with `--no-seals`.
+- **A power cut can raise one false `end`.** Nothing makes the slip's update reach the disk before the lines that follow it. Look, then mark it as seen.
+- **A stop at the wrong moment** of a start that found something (after its seal, before the slip is updated) shows that start's findings once more: with a slip, plus an `end` for `judgements.jsonl`; after a start that had no slip, as a second `unconfirmed`.
+- **A slip the server could not write** (a full disk, a file held open on Windows) is removed, so the next start reports `unconfirmed` and not a false `end`. If the removal fails too, a stop before the next write can raise one false `end`.
+- **An older Spookling** writing to the folder shows as one `end`. **A folder synced between two computers** shows an `end` at each switch.
+- **Both records emptied** is reported as `emptied`, also when you did it yourself to start over (deleting `.memory/` or its two files). An empty memory has no record to hold the finding, so it shows under your prompts at every start and cannot be marked as seen yet. The first new turn, or an import, brings a seal that holds it; mark it as seen then.
+- **Slips stay** after a clean stop and after `uninstall`, and each holds its folder's path. Delete `~/.spookling/slips/` to remove them; each folder's next start then reports `unconfirmed`, once.
+- **The `.sh` prompt hook** (macOS and Linux, not wired by `init`) shows no line under prompts.
+- **`spookling-memory export` and `import` run by hand**, with no server, seal as if seals were on.
 
 ### Advanced
 
@@ -513,21 +600,23 @@ Your memory is not locked inside a tool. It is a folder of plain files.
 
 `.memory/` goes in the folder you run `init` in. With `--scope project`, that is the project. With `--scope user`, it is your home folder: run `init` there, and every project talks to that one memory.
 
-It holds two records. Both are append-only. Nothing in them is ever rewritten.
+It holds two records. Both are append-only. Spookling never rewrites a line in them, and the server seals them, so a change made by something else shows at the next start ([how](#when-the-records-are-changed-outside-the-server)).
 
 - **`log.jsonl`, the log.** Every message, word for word, with its time.
-- **`judgements.jsonl`, the judgement log.** Every call a model made, and every reset, written before it changes anything.
+- **`judgements.jsonl`, the judgement log.** Every call a model made, and every reset, written before it changes anything. Also the server's seals.
 
 Everything else rebuilds: facts, events, rules, names, the profile page, the survivor block, the search index. Facts are rebuilt by replaying the judgement log, so past calls are reused, not re-guessed. A view is never the only copy of anything. Beside them sit caches, your key, and the server's pid and log.
 
-So moving is one file. Export writes a `.spookling` archive of the two records. Import restores it into an empty memory and rebuilds every view. The same question gets the same context before and after.
+So moving is one file. Export seals the two records and writes them, line for line, into a `.spookling` archive. Import checks the archive against its seals, restores it into an empty memory and rebuilds every view; a changed archive is refused, and nothing is loaded. The same question gets the same context before and after.
 
 ```text
-memory_export      # MCP tool in Claude Code: writes the archive to a path you name
-memory_import      # MCP tool: restores it into an empty memory; the views rebuild
-GET  /v1/export    # the same over HTTP, on 127.0.0.1:7447
-POST /v1/import    # the archive, as application/octet-stream
+memory_export              # MCP tool in Claude Code: writes the archive to a path you name
+memory_import              # MCP tool: restores it into an empty memory; the views rebuild
+spookling export <file>    # the same from a terminal; the file is yours alone to read, and never replaces an existing one
+spookling import <file>    # restores it into an empty memory; says so when the archive could not be verified
 ```
+
+Over HTTP these are `GET /v1/export` and `POST /v1/import` (the archive as `application/octet-stream`); `spookling api GET /v1/export -o <file>` reaches them (see [How the hooks find the server](#how-the-hooks-find-the-server)).
 
 Import into a fresh install, before its first chat. The archive is the same for every harness. Start in Claude Code or Codex. Carry the same memory between them or to a new machine today, and to the Spookling app when it lands. Same facts, same rules, same history. No re-teaching. No vendor holding your past hostage.
 
@@ -549,11 +638,11 @@ Changed your mind? Undo appends the reverse ruling. Everything comes back as it 
 For builders:
 
 ```text
-POST /v1/reset         # one "reset" ruling at now
-POST /v1/reset/undo    # the reverse ruling; everything returns
+spookling reset            # one "reset" ruling at now; asks first (--yes skips the question, --note "<why>" records a reason)
+spookling reset --undo     # the reverse ruling; everything returns
 ```
 
-The same reset is the `memory_reset` MCP tool in Claude Code (`undo: true` reverses it). The reset button in the Spookling app calls `POST /v1/reset`. This repo ships the endpoint; the button lives in the app.
+The same reset is the `memory_reset` MCP tool in Claude Code (`undo: true` reverses it). Over HTTP it is `POST /v1/reset` and `POST /v1/reset/undo`. The reset button in the Spookling app calls `POST /v1/reset`. This repo ships the endpoint; the button lives in the app. A server started with `init --require-signed` answers 401 to any request without its stamp, so a button that sends a plain request does not work with that setting.
 
 Reset is not delete. If you need data gone for good, that is the purge command, which is on the list (see Privacy).
 
@@ -590,7 +679,7 @@ What leaves your machine, and when:
 
 - **If you log in, finished sessions upload to the Spookling app,** private to you until you share them (see [Team memory](#team-memory)). Without a login nothing is uploaded.
 
-The server listens on 127.0.0.1 only. Pasted secrets can land in the log. Each new turn has its keys and tokens masked before it is logged (`sk-` keys, AWS key IDs, GitHub tokens, `NAME_TOKEN=value` lines), and uploaded turns are masked again, with JWTs, private-key blocks, URL credentials, Slack tokens and Stripe keys added. A secret in another shape gets through, and the log is append-only. A purge command is on the list. Keep `.memory/` out of shared repos until then.
+The server listens on 127.0.0.1 only. The hooks and tools find it through an address file only you can read, and use a reply only when it carries the server's stamp; what that does and does not cover is under [How the hooks find the server](#how-the-hooks-find-the-server). Pasted secrets can land in the log. Each new turn has its keys and tokens masked before it is logged (`sk-` keys, AWS key IDs, GitHub tokens, `NAME_TOKEN=value` lines), and uploaded turns are masked again, with JWTs, private-key blocks, URL credentials, Slack tokens and Stripe keys added. A secret in another shape gets through, and the log is append-only. A purge command is on the list. Keep `.memory/` out of shared repos until then.
 
 ---
 

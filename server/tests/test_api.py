@@ -7,7 +7,7 @@ import pytest
 from conftest import HISTORY, NOW, TAGS, Stub, turns
 from fastapi.testclient import TestClient
 
-from spookling_memory import hooks
+from spookling_memory import agents, hooks
 from spookling_memory.api import create_app
 from spookling_memory.core.recall import ABSTAIN
 
@@ -33,7 +33,9 @@ def test_every_endpoint(open_store):
 
     other = client(open_store("b"))
     restored = other.post("/v1/import", content=archive.content, headers={"content-type": "application/octet-stream"})
-    assert restored.json() == {"events": 12, "judgements": stats["n_decisions"]}
+    # one ruling was still owed when the archive was made: the import makes it, as the source did at its next question,
+    # and then seals what it wrote
+    assert restored.json() == {"events": 12, "judgements": stats["n_decisions"] + 1}
     assert other.post("/v1/retrieve", json=q).json() == got
     again = other.post("/v1/import", content=archive.content, headers={"content-type": "application/octet-stream"})
     assert again.status_code == 409 and "not empty" in again.json()["detail"]
@@ -45,6 +47,24 @@ def test_every_endpoint(open_store):
     assert c.post("/v1/reset/undo", json={}).json()["of"] == r["id"]
     assert "Toyota Corolla" in c.post("/v1/retrieve", json={"question": "What car do I drive?"}).json()["context"]
     assert c.post("/v1/reset/undo", json={}).status_code == 409
+
+
+def test_turns_written_by_the_model_need_the_servers_switch(open_store):
+    """`serve --model-ingest`, off by default. Off, a session that names the MCP tool as its writer is refused before
+    anything is logged; a caller that names no writer is taken as before (that door is not this switch's)."""
+    body = {"id": "s1", "turns": turns(["I drive a Toyota Corolla, nothing fancy."])}
+    closed = open_store("closed")
+    c = client(closed)
+    assert c.get("/v1/stats").json()["model_ingest"] is False
+    r = c.post("/v1/ingest", json=body | {"agent": agents.MCP})
+    assert r.status_code == 403 and "--model-ingest" in r.json()["detail"] and closed.mem.log.events == []
+    assert c.post("/v1/ingest", json=body).json() == {"logged": 2}
+    assert {e.agent for e in closed.mem.log.events} == {agents.USER}
+    opened = open_store("open")
+    c = TestClient(create_app(opened, model_ingest=True), base_url="http://127.0.0.1:7447")
+    assert c.get("/v1/stats").json()["model_ingest"] is True
+    assert c.post("/v1/ingest", json=body | {"agent": agents.MCP}).json() == {"logged": 2}
+    assert {e.agent for e in opened.mem.log.events} == {agents.MCP}
 
 
 def test_guards(open_store):

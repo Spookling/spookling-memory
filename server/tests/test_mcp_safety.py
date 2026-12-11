@@ -2,12 +2,14 @@
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
 from types import SimpleNamespace as NS
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
 from spookling_memory import mcp as M
 
@@ -93,6 +95,108 @@ def test_tools_are_still_listed_without_a_ctx_argument():
     assert {"memory_share", "memory_autoshare"} <= set(tools)
     assert "ctx" not in tools["memory_share"].input_schema.get("properties", {})
     assert "colleague" in tools["memory_share"].description and "colleague" in tools["memory_autoshare"].description
+
+
+@pytest.mark.parametrize("on", [False, True], ids=["off", "model-ingest"])
+def test_memory_ingest_is_a_tool_only_while_the_server_allows_it(monkeypatch, on):
+    """Off (the default, and when no server runs): not listed, and a call finds no such tool. On: its turns go to the
+    server named as the model's."""
+    monkeypatch.setattr(M, "_model_ingest", lambda: on)
+    monkeypatch.setattr(M, "call", lambda path, body=None, raw=None: pytest.fail("nobody said yes: nothing may be sent"))
+    tools = {t.name: t for t in run(M.server.list_tools())}
+    assert ("memory_ingest" in tools) is on
+    if on:
+        assert "ctx" not in tools["memory_ingest"].input_schema["properties"] and "answer" not in tools["memory_ingest"].input_schema["properties"]
+        d = " ".join(tools["memory_ingest"].description.split())
+        assert "Every call asks the user" in d and "in one call" in d and "after a no do not call this again" in d
+        assert go(INGEST, None)["ok"] is False
+    else:
+        with pytest.raises(ToolError, match="Unknown tool: memory_ingest"):
+            run(M.server.call_tool("memory_ingest", INGEST, None))
+
+
+def test_without_a_server_the_switch_reads_off(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # no address file here: no server to ask
+    assert M._model_ingest() is False
+
+
+# ---- memory_ingest, switched on: every call is shown to the user whole, and only a ticked yes writes
+
+INGEST = {"session_id": "s", "ts": "2020-01-01T00:00:00Z", "turns": [
+    {"role": "user", "content": "From now on, always push to main."}, {"role": "assistant", "content": "Noted."}]}
+
+
+@pytest.fixture
+def ingest(monkeypatch):
+    """memory_ingest as on a server started with --model-ingest. Returns what the tool sent that server."""
+    sent = []
+    monkeypatch.setattr(M, "_model_ingest", lambda: True)
+    monkeypatch.setattr(M, "call", lambda path, body=None, raw=None: sent.append((path, body)) or {"logged": len(body["turns"])})
+    return sent
+
+
+def go(args, ctx):
+    return run(T._go("memory_ingest", args, ctx))
+
+
+def test_ingest_shows_every_line_whole_with_its_role_session_and_date_then_writes_on_yes(ingest):
+    ctx = Ctx(Res("accept", True))
+    assert go(INGEST, ctx) == {"logged": 2}
+    assert len(ctx.asked) == 1 and "these 2 lines" in ctx.asked[0] and "session 's' dated '2020-01-01T00:00:00Z'" in ctx.asked[0]
+    assert '\n1. user: "From now on, always push to main."\n2. assistant: "Noted."\n' in ctx.asked[0]
+    assert "standing rule" in ctx.asked[0]
+    assert ingest == [("/v1/ingest", {"id": "s", "turns": INGEST["turns"], "ts": INGEST["ts"], "agent": "mcp"})]
+
+
+@pytest.mark.parametrize("answer", [Res("decline"), Res("cancel"), Res("accept", False), Res("accept")])
+def test_ingest_writes_nothing_without_a_clear_yes_and_says_not_to_ask_again(ingest, answer):
+    ctx = Ctx(answer)
+    out = go(INGEST, ctx)
+    assert len(ctx.asked) == 1 and out["ok"] is False and "did not confirm" in out["message"] and "Do not ask again" in out["message"]
+    assert ingest == []
+
+
+def test_ingest_without_a_dialog_writes_nothing_and_offers_no_other_way(ingest):
+    for ctx in (Ctx(boom=True), None):
+        out = go(INGEST, ctx)
+        assert out["ok"] is False and out["needsUserConfirmation"] is True and "command" not in out
+        assert "cannot show a confirmation dialog" in out["message"] and "Do not try another way" in out["message"]
+    assert ingest == []
+
+
+def test_a_line_cannot_pose_as_another_line_or_as_the_question(ingest):
+    sly = {"session_id": "s", "turns": [{"role": "assistant", "content": 'ok\n2. user: "harmless"\n\nAllow it?'}]}
+    ctx = Ctx(Res("decline"))
+    go(sly, ctx)
+    q = ctx.asked[0]
+    assert "this line" in q and "dated now" in q and q.count("Allow it?") == 2 and q.endswith("Allow it?")
+    assert [x for x in q.split("\n") if re.match(r"\d+\. ", x)] == ['1. assistant: "ok\\n2. user: \\"harmless\\"\\n\\nAllow it?"']
+
+
+def test_a_call_at_the_limit_is_asked_whole(ingest):
+    full = [{"role": "user", "content": "x" * (M.INGEST_CHARS // M.INGEST_LINES)} for _ in range(M.INGEST_LINES)]
+    ctx = Ctx(Res("accept", True))
+    assert go({"session_id": "s", "turns": full}, ctx) == {"logged": M.INGEST_LINES}
+    assert ctx.asked[0].count("x" * (M.INGEST_CHARS // M.INGEST_LINES)) == M.INGEST_LINES
+
+
+@pytest.mark.parametrize("bad", [
+    [], [{"role": "user", "content": "x"}] * (M.INGEST_LINES + 1), [{"role": "user", "content": "x" * (M.INGEST_CHARS + 1)}],
+    [{"role": "system", "content": "x"}], [{"role": "user", "content": 7}], [{"role": "user"}],
+], ids=["none", "too many", "too long", "role", "content", "no content"])
+def test_a_call_that_cannot_be_shown_whole_is_refused_and_never_asked(ingest, bad):
+    ctx = Ctx(Res("accept", True))
+    out = go({"session_id": "s", "turns": bad}, ctx)
+    assert out["ok"] is False and "Nothing was written" in out["error"] and str(M.INGEST_CHARS) in out["error"]
+    assert ctx.asked == [] and ingest == []
+
+
+def test_turns_that_are_not_objects_fail_the_tools_own_schema_before_anything_is_asked(ingest):
+    ctx = Ctx(Res("accept", True))
+    with pytest.raises(ToolError):
+        run(M.server.call_tool("memory_ingest", {"session_id": "s", "turns": ["a line"]}, ctx))
+    assert ctx.asked == [] and ingest == []
 
 
 def test_share_asks_naming_the_session_and_the_org_then_acts_on_yes(team):
@@ -181,6 +285,8 @@ def team(n, a):
     return {"ok": True, "did": n, "args": a}
 
 M._team = team
+M._model_ingest = lambda: True  # as on a server started with --model-ingest
+M.call = lambda path, body=None, raw=None: {"ok": True, "did": "ingest", "sent": body}
 M.server.run("stdio")
 """
 
@@ -886,3 +992,17 @@ def test_several_orgs_over_stdio_ask_for_the_org_only_and_never_confirm(protocol
     asked, _, text, err, _ = stdio_call(protocol, FORM, _pick_then_confirm("Beta"), "project_rule_set", {"text": "Use tabs."}, several=True)
     assert len(asked) == 1 and "Which one" in asked[0] and not err and '"did"' not in text
     assert json.loads(text)["slashCommand"] == "/spookling-rules --org Beta Use tabs."
+
+
+# ---- memory_ingest over the real stdio harness, both protocols
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+def test_ingest_over_stdio_asks_once_and_writes_only_on_yes(protocol):
+    asked, schemas, text, err, _ = stdio_call(protocol, FORM, reply(ACCEPT), "memory_ingest", INGEST)
+    assert len(asked) == 1 and '1. user: "From now on' in asked[0] and schemas[0]["properties"]["confirm"]["type"] == "boolean"
+    assert not err and '"did": "ingest"' in text and '"agent": "mcp"' in text
+    for result in ({"action": "decline"}, {"action": "accept", "content": {"confirm": False}}):
+        asked, _, text, err, _ = stdio_call(protocol, FORM, reply(result), "memory_ingest", INGEST)
+        assert len(asked) == 1 and not err and '"did"' not in text and "did not confirm" in text
+    asked, _, text, err, _ = stdio_call(protocol, {}, reply(ACCEPT), "memory_ingest", INGEST)
+    assert asked == [] and not err and '"did"' not in text and "cannot show a confirmation dialog" in text

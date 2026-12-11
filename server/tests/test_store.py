@@ -95,7 +95,7 @@ def test_a_line_separator_inside_a_turn_survives_a_reopen_and_an_archive(open_st
     s.close()
     assert b"\r\n" not in (tmp_path / "m" / "log.jsonl").read_bytes()  # \n line ends on every OS
     assert open_store().mem.log.events[0].text == text
-    assert read_archive(tmp_path / "a.spookling")[0][0]["text"] == text
+    assert read_archive(tmp_path / "a.spookling")[0].rows[0]["text"] == text
 
 
 def test_the_windows_lock_refuses_a_second_open_and_frees_on_close(monkeypatch, tmp_path):

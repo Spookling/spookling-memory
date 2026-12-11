@@ -50,20 +50,36 @@ def fill(store, sessions=HISTORY):
 
 
 @pytest.fixture(autouse=True)
-def offline(monkeypatch):
+def offline():
+    """A model call fails the test. A MonkeyPatch of its own, as own_home's: a test's monkeypatch.undo() keeps it."""
     def refuse(*a, **k):
         raise AssertionError("a test made a model call")
 
-    monkeypatch.setattr(triage_mod, "call", refuse)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(triage_mod, "call", refuse)
+        yield
+
+
+@pytest.fixture(autouse=True)
+def own_home(tmp_path_factory):
+    """Every test a home of its own: a Store keeps its slip in ~/.spookling/slips, and the real ~/.spookling is never
+    touched. Started processes inherit it. A MonkeyPatch of its own, not the test's: a test that calls
+    monkeypatch.undo() (to stop a fault it set up) would otherwise put the real home back for the rest of the test."""
+    h = tmp_path_factory.mktemp("home")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("HOME", str(h))
+        mp.setenv("USERPROFILE", str(h))
+        yield h
 
 
 @pytest.fixture
 def open_store(tmp_path):
-    """open_store(name) -> a Store on tmp_path/name with the stub triage, closed after the test."""
+    """open_store(name) -> a Store on tmp_path/name with the stub triage, closed after the test. seals: as serve's
+    --no-seals leaves it when False."""
     made = []
 
-    def make(name="m", tags=TAGS):
-        s = Store(tmp_path / name, triage=Stub(tags))
+    def make(name="m", tags=TAGS, seals=True):
+        s = Store(tmp_path / name, triage=Stub(tags), seals=seals)
         made.append(s)
         return s
 

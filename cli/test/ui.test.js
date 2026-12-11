@@ -51,7 +51,7 @@ test('sprite: every frame keeps the hat, eyes and smile; only the tail streaks m
 test('the JSON shown before a merge parses to exactly what is merged', () => {
   const hs = hookHandlers('/opt/my spookling/hooks');
   assert.deepEqual(JSON.parse(hooksJson(hs)), { hooks: Object.fromEntries(Object.entries(hs).map(([ev, h]) => [ev, [{ hooks: [h] }]])) });
-  const e = mcpEntry('/opt/my spookling/server', 'http://127.0.0.1:7447');
+  const e = mcpEntry('/opt/my spookling/server', '/work/my app/.memory');
   assert.deepEqual(JSON.parse(mcpJson(e)), { mcpServers: { [MCP_NAME]: e } });
 });
 
@@ -148,6 +148,61 @@ test('status names the wired tagger, and the key it needs', async () => {
   assert.match((await run({ model: 'anthropic/claude-haiku-4.5', via: 'anthropic' }))('keys'), /^! keys/);
   assert.equal(taggerText({ model: 'anthropic/claude-haiku-4.5', via: 'anthropic' }), 'anthropic/claude-haiku-4.5 through the Anthropic API');
   assert.equal((await run(null))('tagger'), '! tagger   unknown (the server is down, or older than this wizard)');
+});
+
+test('status says when the server takes stamped requests only, and what it found when its address file or its records were touched', async () => {
+  const dir = tmpHome('spk-status-');
+  const said = [], write = process.stdout.write, cfg = process.env.CLAUDE_CONFIG_DIR;
+  const run = async (more) => {
+    said.length = 0;
+    process.env.CLAUDE_CONFIG_DIR = join(dir, 'cfg');
+    process.stdout.write = (s) => { said.push(String(s)); return true; };
+    try { await status(dir, async () => ({ n_events: 0, tagger: { model: 'typesafe/jev-router', via: 'openrouter' }, ...more })); } finally {
+      process.stdout.write = write;
+      if (cfg === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = cfg;
+    }
+    const text = said.join('').replace(/\x1b\[[0-9;]*m/g, '');
+    return (label) => text.split('\n').filter((l) => l.includes(` ${label.padEnd(8)} `)).map((l) => l.trim());
+  };
+  let line = await run({}); // a server older than these fields
+  assert.doesNotMatch(line('server')[0], /stamped/);
+  assert.deepEqual(line('address'), []);
+  line = await run({ require_signed: false, address_alerts: [] });
+  assert.doesNotMatch(line('server')[0], /stamped/);
+  assert.deepEqual(line('address'), []);
+  line = await run({ require_signed: true, address_alerts: [{ at: '2026-12-07T10:02:00Z', what: 'its address file was removed' }] });
+  assert.match(line('server')[0], /^✓ server +up on 127\.0\.0\.1:\d+.*, stamped requests only$/);
+  assert.deepEqual(line('address'), ['! address  2026-12-07T10:02:00Z: its address file was removed. The server put its own file back; details in .memory/server.log']);
+  line = await run({ require_signed: false, model_ingest: true });
+  assert.match(line('server')[0], /^✓ server +up on 127\.0\.0\.1:\d+.*, the model may write turns$/);
+  // changes to log.jsonl or judgements.jsonl the user has not marked as seen (integrity.py): the last three, and the command
+  assert.deepEqual(line('records'), []);
+  assert.deepEqual((await run({ integrity: { findings: [], unseen: [] } }))('records'), []);
+  const found = (n) => ({ kind: 'changed', file: 'log.jsonl', at: `2026-12-0${n}T10:00:00Z`, says: `finding ${n}` });
+  line = await run({ integrity: { findings: [], unseen: [found(1)] } });
+  assert.deepEqual(line('records'), ['! records  2026-12-01T10:00:00Z: finding 1', '! records  Run spookling check in a terminal to see it and mark as seen']);
+  line = await run({ integrity: { findings: [], unseen: [1, 2, 3, 4, 5].map(found) } });
+  assert.deepEqual(line('records'), ['! records  2026-12-03T10:00:00Z: finding 3', '! records  2026-12-04T10:00:00Z: finding 4', '! records  2026-12-05T10:00:00Z: finding 5',
+    '! records  2 more before these. Run spookling check in a terminal to see them and mark as seen']);
+  // found and not in a seal yet (integrity.waiting: the seal could not be written, or the memory is empty): shown too,
+  // and the hint does not offer a mark that cannot be made
+  line = await run({ integrity: { findings: [], unseen: [], waiting: [{ kind: 'end', file: 'log.jsonl', says: 'finding w' }] } });
+  assert.deepEqual(line('records'), ['! records  finding w', '! records  Run spookling check in a terminal to see it']);
+  line = await run({ integrity: { findings: [], unseen: [found(1)], waiting: [{ kind: 'end', file: 'log.jsonl', says: 'finding w' }] } });
+  assert.deepEqual(line('records'), ['! records  2026-12-01T10:00:00Z: finding 1', '! records  finding w', '! records  Run spookling check in a terminal to see them']);
+  // no slip at this start (the first start after the upgrade, a moved folder): the reason, as the server words it
+  line = await run({ integrity: { findings: [], unseen: [], unconfirmed: 'the end of the records could not be confirmed at this start: no slip' } });
+  assert.deepEqual(line('records'), ['! records  the end of the records could not be confirmed at this start: no slip']);
+  assert.deepEqual((await run({ integrity: { findings: [], unseen: [], unconfirmed: null } }))('records'), []);
+  // this server could not write its slip (integrity.slip_error): why the same finding comes back at every start
+  line = await run({ integrity: { findings: [], unseen: [], slip_error: 'the server could not write its slip (OSError)' } });
+  assert.deepEqual(line('records'), ['! records  the server could not write its slip (OSError)']);
+  assert.deepEqual((await run({ integrity: { findings: [], unseen: [], slip_error: null } }))('records'), []);
+  line = await run({ require_signed: true, model_ingest: true });
+  assert.match(line('server')[0], /, stamped requests only, the model may write turns$/);
+  line = await run({ no_seals: true }); // serve --no-seals: said on the server line, every time status is run
+  assert.match(line('server')[0], /^✓ server +up on 127\.0\.0\.1:\d+.*, records not sealed$/);
+  assert.doesNotMatch((await run({ no_seals: false }))('server')[0], /sealed/);
 });
 
 test('status shows a failing model key, and says the turns are still saved', async () => {

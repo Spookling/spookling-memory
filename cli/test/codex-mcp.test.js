@@ -6,8 +6,9 @@ import { dirname, join } from 'node:path';
 import { tmpHome } from './helpers.mjs';
 import { addCodexMcp, codexConfigPath, codexEntry, codexMcpEntry, codexMcpToml, mcpEntry, removeCodexMcp } from '../src/hooks.js';
 
-const URL_ = 'http://127.0.0.1:7447';
-const entry = (v = '0.2.0', dir = `/home/me/.spookling-memory/${v}/server`) => mcpEntry(dir, URL_);
+const URL_ = 'http://127.0.0.1:7447'; // what entries from older versions carry
+const FOLDER = '/work/app/.memory';
+const entry = (v = '0.2.0', dir = `/home/me/.spookling-memory/${v}/server`) => mcpEntry(dir, FOLDER);
 const USER = [
   '# my codex config', 'model = "gpt-5"', '', '[projects."/work/app"]', 'trust_level = "trusted"', '',
   '[mcp_servers.other]', 'command = "npx"', 'args = ["-y", "thing"]', '',
@@ -17,9 +18,10 @@ test('the entry is Claude\'s command in Codex\'s shape: command, args, env, no t
   assert.equal(codexMcpToml(entry()), [
     '[mcp_servers.spookling-memory]', 'command = "uv"',
     'args = ["run", "--project", "/home/me/.spookling-memory/0.2.0/server", "spookling-memory", "mcp"]', '',
-    '[mcp_servers.spookling-memory.env]', 'SPOOKLING_MEMORY_URL = "http://127.0.0.1:7447"', '',
+    '[mcp_servers.spookling-memory.env]', 'SPOOKLING_MEMORY_FOLDER = "/work/app/.memory"', '',
   ].join('\n'));
-  assert.deepEqual(codexEntry(entry()).env, { SPOOKLING_MEMORY_URL: URL_ });
+  assert.deepEqual(codexEntry(entry()).env, { SPOOKLING_MEMORY_FOLDER: FOLDER });
+  assert.ok(!codexMcpToml(mcpEntry('/home/me/.spookling-memory/0.2.0/server')).includes('.env]'), 'no folder: no env table');
   assert.equal(codexConfigPath('/p', 'project', {}), join('/p', '.codex', 'config.toml'));
   assert.equal(codexConfigPath('/p', 'user', { CODEX_HOME: '/h' }), join('/h', 'config.toml'));
 });
@@ -55,6 +57,7 @@ test('a stale entry (older version folder) is replaced in place; neighbours and 
   assert.ok(!next.includes('0.1.3') && !next.includes('startup_timeout_sec'));
   assert.equal(next.match(/\[mcp_servers\.spookling-memory\]/g).length, 1);
   assert.equal(next.match(/\.env\]/g).length, 1);
+  assert.ok(!next.includes('SPOOKLING_MEMORY_URL') && next.includes('SPOOKLING_MEMORY_FOLDER = "/work/app/.memory"'), 'the old entry\'s fixed port is gone');
   for (const keep of ['a = 1', '[mcp_servers.spookling-memory.tools.team_sessions]', 'approval_mode = "approve"', '[tui]', 'x = 1']) assert.ok(next.includes(keep), keep);
   assert.ok(next.indexOf('a = 1') < next.indexOf('[mcp_servers.spookling-memory]') && next.indexOf('[mcp_servers.spookling-memory]') < next.indexOf('[tui]'));
   // remove takes the whole server: main, env and its sub-tables
@@ -118,7 +121,7 @@ test('init writes the MCP entry to the project .codex/config.toml, once, and kee
   const before = 'model = "x"\n';
   const { out, proj } = inSandbox(`
     yes();
-    const e = mcpEntry('/h/.spookling-memory/0.2.0/server', 'http://127.0.0.1:7447');
+    const e = mcpEntry('/h/.spookling-memory/0.2.0/server', '/p/.memory');
     const c = ctx('project');
     await codexMcp(c, e);
     await codexMcp(c, e);
@@ -136,7 +139,7 @@ test('user scope without the codex CLI edits $CODEX_HOME/config.toml; a stale en
   const stale = addCodexMcp(USER, entry('0.1.3'));
   const { home } = inSandbox(`
     yes();
-    await codexMcp(ctx('user'), mcpEntry('/h/.spookling-memory/0.2.0/server', 'http://127.0.0.1:7447'));
+    await codexMcp(ctx('user'), mcpEntry('/h/.spookling-memory/0.2.0/server', '/p/.memory'));
     setFeed(null);
   `, { path: NODE_DIR, files: { 'codex/config.toml': stale } });
   const cfg = readFileSync(join(home, 'codex', 'config.toml'), 'utf8');
@@ -149,8 +152,8 @@ test('user scope with the codex CLI: codex mcp add, then remove and add for a st
   const path = process.env.PATH;
   const { home } = inSandbox(`
     yes();
-    await codexMcp(ctx('user'), mcpEntry('/h/.spookling-memory/0.1.3/server', 'http://127.0.0.1:7447'));
-    await codexMcp(ctx('user'), mcpEntry('/h/.spookling-memory/0.2.0/server', 'http://127.0.0.1:7447'));
+    await codexMcp(ctx('user'), mcpEntry('/h/.spookling-memory/0.1.3/server', '/p/.memory'));
+    await codexMcp(ctx('user'), mcpEntry('/h/.spookling-memory/0.2.0/server', '/p/.memory'));
     setFeed(null);
   `, { path, files: { 'codex/config.toml': USER } });
   const cfg = readFileSync(join(home, 'codex', 'config.toml'), 'utf8');

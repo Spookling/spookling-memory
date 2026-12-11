@@ -3,10 +3,9 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync, existsSync, utimesSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import http from 'node:http';
 import path, { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { tmpHome } from './helpers.mjs';
+import { memoryServer, tmpHome } from './helpers.mjs';
 import { addHooks, addStatusLine, hookHandlers, isOurStatus, removeHooks, removeStatusLine, statusCommand } from '../src/hooks.js';
 
 const HOOKS = fileURLToPath(new URL('../../hooks/', import.meta.url));
@@ -125,68 +124,74 @@ test('status reports the ghost; uninstall takes it out and puts your status line
   assert.match(r.stdout, /✓ ghost +not in the status line/);
 });
 
-// a fake memory server: the reply body plus the pulse header the real one sends
-async function serve(reply, pulse) {
-  const srv = http.createServer((req, res) => {
-    req.resume();
-    req.on('end', () => {
-      res.setHeader('content-type', 'application/json');
-      if (pulse) res.setHeader('x-spookling-pulse', JSON.stringify(pulse));
-      res.end(JSON.stringify(reply));
-    });
-  });
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  return { url: `http://127.0.0.1:${srv.address().port}`, close: () => new Promise((r) => srv.close(r)) };
-}
-const hook = (file, url, d, input) => new Promise((res) => {
-  const c = spawn(process.execPath, [join(HOOKS, file)], { env: { PATH: process.env.PATH, HOME: d, USERPROFILE: d, SPOOKLING_MEMORY_URL: url } });
+// a fake memory server for the project d: its address file, the stamped reply body, and the pulse header the real one sends
+const serve = (d, reply, pulse) => memoryServer({ home: d, folder: join(d, '.memory'), reply: () => ({ body: reply, pulse }) });
+// with no serve(d, …) the home has no address file: the hook finds no server
+const hook = (file, d, input) => new Promise((res) => {
+  const c = spawn(process.execPath, [join(HOOKS, file)], { env: { PATH: process.env.PATH, HOME: d, USERPROFILE: d } });
   let out = '';
   c.stdout.on('data', (x) => { out += x; });
   c.on('close', (code) => res({ code, out, pulse: existsSync(join(d, '.memory', 'pulse.json')) ? JSON.parse(readFileSync(join(d, '.memory', 'pulse.json'), 'utf8')) : null }));
   c.stdin.end(JSON.stringify({ session_id: 's1', cwd: d, ...input }));
 });
 
+test('UserPromptSubmit: the server\'s word about its address file reaches the user, under the recall line, and stays out of the pulse', async () => {
+  const ctx = { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: '<recalled-data>…</recalled-data>' } };
+  const alert = 'Spookling Memory: its address file was removed. The server put its own file back.';
+  let d = project(), s = await serve(d, ctx, { facts: 1, rules: 0, events: 0, chats: 0, alert });
+  try {
+    const r = await hook('user-prompt-submit.js', d, { prompt: 'what car?' });
+    assert.equal(r.code, 0);
+    assert.deepEqual(JSON.parse(r.out), { ...ctx, systemMessage: `👻 1 fact from memory\n⚠ ${alert}` });
+    assert.deepEqual({ ...r.pulse, at: 0 }, { at: 0, session: 's1', event: 'prompt', up: true, facts: 1, rules: 0, events: 0, chats: 0 }, 'the status line reads counts, not sentences');
+  } finally { await s.close(); }
+  d = project(); s = await serve(d, {}, { alert }); // nothing recalled for this prompt: the word still gets through
+  try {
+    const r = await hook('user-prompt-submit.js', d, { prompt: 'hi' });
+    assert.deepEqual(JSON.parse(r.out), { systemMessage: `⚠ ${alert}` }, 'for the user: nothing is added to what the model reads');
+  } finally { await s.close(); }
+});
+
 test('UserPromptSubmit: the pulse gets the counts, and the transcript a line only when this prompt recalled something', async () => {
   const ctx = { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: '<recalled-data>…</recalled-data>' } };
-  let s = await serve(ctx, { facts: 3, rules: 1, events: 0, chats: 0, chars: 31, cap: 10000 });
+  let d = project(), s = await serve(d, ctx, { facts: 3, rules: 1, events: 0, chats: 0, chars: 31, cap: 10000 });
   try {
-    const d = project(), r = await hook('user-prompt-submit.js', s.url, d, { prompt: 'what car?' });
+    const r = await hook('user-prompt-submit.js', d, { prompt: 'what car?' });
     assert.equal(r.code, 0);
     assert.deepEqual(JSON.parse(r.out), { ...ctx, systemMessage: '👻 3 facts and 1 rule from memory' });
     assert.deepEqual({ ...r.pulse, at: 0 }, { at: 0, session: 's1', event: 'prompt', up: true, facts: 3, rules: 1, events: 0, chats: 0, chars: 31, cap: 10000 });
   } finally { await s.close(); }
-  s = await serve(ctx, { facts: 0, rules: 2, events: 0, chats: 0 });
+  d = project(); s = await serve(d, ctx, { facts: 0, rules: 2, events: 0, chats: 0 });
   try {
-    const r = await hook('user-prompt-submit.js', s.url, project(), { prompt: 'hi' });
+    const r = await hook('user-prompt-submit.js', d, { prompt: 'hi' });
     assert.deepEqual(JSON.parse(r.out), ctx, 'standing rules come with every prompt: no line for them');
   } finally { await s.close(); }
-  s = await serve(ctx, null); // an older server: no header, the reply passes through untouched
-  try { assert.equal((await hook('user-prompt-submit.js', s.url, project(), { prompt: 'hi' })).out, JSON.stringify(ctx)); } finally { await s.close(); }
+  d = project(); s = await serve(d, ctx, null); // no pulse header: the reply passes through untouched
+  try { assert.equal((await hook('user-prompt-submit.js', d, { prompt: 'hi' })).out, JSON.stringify(ctx)); } finally { await s.close(); }
 });
 
 test('PreCompact and Stop: a pulse each, nothing printed; a dead server is "asleep"; no .memory, no file', async () => {
-  const s = await serve({}, { kept: 3, rules: 2, lines: 40 });
+  const d = project(), s = await serve(d, {}, { kept: 3, rules: 2, lines: 40 });
   try {
-    const d = project();
-    const pre = await hook('pre-compact.js', s.url, d, { hook_event_name: 'PreCompact', trigger: 'manual' });
+    const pre = await hook('pre-compact.js', d, { hook_event_name: 'PreCompact', trigger: 'manual' });
     assert.equal(pre.out, '');
     assert.deepEqual([pre.pulse.event, pre.pulse.kept, pre.pulse.rules, pre.pulse.lines, pre.pulse.up], ['compact', 3, 2, 40, true]);
-    const stop = await hook('stop.js', s.url, d, {});
+    const stop = await hook('stop.js', d, {});
     assert.deepEqual([stop.out, stop.pulse.event, stop.pulse.up], ['', 'stop', true]);
   } finally { await s.close(); }
   for (const f of ['user-prompt-submit.js', 'pre-compact.js', 'stop.js']) {
-    const r = await hook(f, 'http://127.0.0.1:9', project(), { prompt: 'hi' });
+    const r = await hook(f, project(), { prompt: 'hi' });
     assert.deepEqual([r.code, r.out, r.pulse.up], [0, '', false], f);
   }
   const bare = tmpHome('spk-bare-');
-  await hook('stop.js', 'http://127.0.0.1:9', bare, {});
+  await hook('stop.js', bare, {});
   assert.ok(!existsSync(join(bare, '.memory')), 'a hook never creates .memory');
 });
 
 test('user scope: a project without .memory uses ~/.memory, for the hooks and the status line alike', async () => {
   const home = project(), work = tmpHome('spk-work-');
   await new Promise((res) => {
-    const c = spawn(process.execPath, [join(HOOKS, 'stop.js')], { env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, SPOOKLING_MEMORY_URL: 'http://127.0.0.1:9' } });
+    const c = spawn(process.execPath, [join(HOOKS, 'stop.js')], { env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home } });
     c.on('close', res);
     c.stdin.end(JSON.stringify({ session_id: 's1', cwd: work }));
   });
