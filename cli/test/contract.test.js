@@ -7,7 +7,7 @@ import { CloudError, createCloud } from '../src/cloud.js';
 import { readCredentials, writeCredentials } from '../src/credentials.js';
 import { tokens } from '../src/account.js';
 import { skippedSessionIds, teamMemoryHook, uploadProblems } from '../src/push.js';
-import { readCache, refresh, teamSession, writeCache } from '../src/team.js';
+import { readCache, refresh, teamSession, teamSessions, writeCache } from '../src/team.js';
 import { main } from '../src/main.js';
 import { status } from '../src/wizard.js';
 
@@ -109,28 +109,55 @@ test('details.reason survives in a CloudError', async () => {
 
 const sess = (id, extra = {}) => ({ id, clientId: id.split(':')[1], owner: { id: 'u2', name: 'Ada' }, title: id, project: 'p', lastTurnAt: '2026-11-03T09:00:00Z', turnCount: 1, sharedWith: ['o1'], ...extra });
 
-async function refreshWith(truncated) {
+function cachedFeed(truncated) {
   const home = homeOf();
   writeCredentials({ token: 't', user: { name: 'Ada' }, apiUrl: 'https://api.t.test' }, { home });
   writeCache({
     orgs: { o1: { name: 'Acme', serverTime: '2026-11-02T00:00:00Z', sharedIds: ['u2:keep', 'u2:old'], ownSharedIds: [] } },
     sessions: {
       k: { orgId: 'o1', orgName: 'Acme', session: sess('u2:keep'), turns: [{ seq: 0, role: 'user', text: 'k', ts: 't' }] },
-      o: { orgId: 'o1', orgName: 'Acme', session: sess('u2:old'), turns: [{ seq: 0, role: 'user', text: 'o', ts: 't' }] },
+      o: { orgId: 'o1', orgName: 'Acme', session: sess('u2:old', { title: 'Previously shared title' }), turns: [{ seq: 0, role: 'user', text: 'Previously shared turn', ts: 't' }] },
     },
   }, home);
   const cloud = {
     listOrgs: async () => ({ orgs: [{ org: { id: 'o1', name: 'Acme' }, membership: { status: 'active' } }] }),
     feed: async () => ({ sessions: [], sharedIds: ['u2:keep'], sharedIdsTruncated: truncated, serverTime: '2026-11-03T00:00:00Z', nextCursor: null }),
-    getSession: async ({ sid }) => ({ session: sess(sid), turns: [{ seq: 0, role: 'user', text: 'x', ts: 't' }], nextAfter: null }),
+    getSession: async () => { throw err(404, null, 'NOT_FOUND'); },
   };
-  await refresh({ home, env: {}, cloud, write: () => {} });
+  return { home, env: {}, cloud };
+}
+
+async function refreshWith(truncated) {
+  const { home, env, cloud } = cachedFeed(truncated);
+  await refresh({ home, env, cloud, write: () => {} });
   return Object.values(readCache(home).sessions).map((e) => e.session.id).sort();
 }
 
-test('refresh purges unshared sessions, but not when the feed says sharedIds was truncated', async () => {
+test('refresh purges sessions absent from both the live feed and shared IDs', async () => {
   assert.deepEqual(await refreshWith(false), ['u2:keep']);
-  assert.deepEqual(await refreshWith(true), ['u2:keep', 'u2:old']);
+  assert.deepEqual(await refreshWith(true), ['u2:keep']);
+});
+
+test('team_sessions withholds cached metadata omitted by a truncated feed', async () => {
+  const listed = await teamSessions(cachedFeed(true));
+  assert.deepEqual(listed.sessions.map((session) => session.id), ['u2:keep']);
+});
+
+test('team_session withholds cached turns after unshare from a truncated feed', async () => {
+  const text = await teamSession({ ...cachedFeed(true), sessionId: 'u2:old' });
+  assert.doesNotMatch(text, /Previously shared|<colleague-session/);
+});
+
+test('team_session reads older sessions omitted by a truncated feed when the live API grants access', async () => {
+  const options = cachedFeed(true);
+  options.cloud.getSession = async ({ sid }) => ({
+    session: sess(sid),
+    turns: [{ seq: 0, role: 'user', text: 'Live older session', ts: 't' }],
+    nextAfter: null,
+  });
+  const text = await teamSession({ ...options, sessionId: 'u2:old' });
+  assert.match(text, /user: Live older session/);
+  assert.doesNotMatch(text, /Previously shared/);
 });
 
 test('team_session reads pages of at most 100 and follows nextAfter', async () => {

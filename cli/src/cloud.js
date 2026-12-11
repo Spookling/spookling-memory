@@ -233,8 +233,9 @@ export function createCloud({ env = process.env, fetchImpl = globalThis.fetch, t
     retrieve({ body, token: t, timeoutMs } = {}) {
       return call('/memory/retrieve', { method: 'POST', token: t || auth(), body, ...(timeoutMs ? { timeoutMs } : {}) });
     },
-    projectContext({ projectKey, token: t, timeoutMs } = {}) {
-      return call(`/memory/context?${new URLSearchParams({ projectKey })}`, { method: 'GET', token: t || auth(), ...(timeoutMs ? { timeoutMs } : {}) });
+    projectContext({ projectKey, orgId, token: t, timeoutMs } = {}) {
+      const query = new URLSearchParams({ projectKey, ...(orgId && { orgId }) });
+      return call(`/memory/context?${query}`, { method: 'GET', token: t || auth(), ...(timeoutMs ? { timeoutMs } : {}) });
     },
     // project rules (typed by the user: /spookling-rules in the chat, or spookling rules at a terminal; the API does not know which)
     getRules({ orgId, projectKey, token: t } = {}) {

@@ -156,6 +156,27 @@ test('cloudRetrieve: a repeat of the same prompt within 60 s is answered from th
   } finally { await api.close(); }
 });
 
+test('hosted Team Memory checks the selected workspace and never replays recalled team content', async () => {
+  const api = await fakeApi(({ method }) => {
+    if (method === 'GET') return { data: { brief: 'Team brief.', status: 'ok' } };
+    return api.seen.length === 1
+      ? ok({ context: 'A workspace decision.', spaces: [{ id: 'org/org-a/dir:x', kind: 'org' }] })
+      : ok({ context: '', items: [], spaces: [], status: 'empty' });
+  });
+  try {
+    const home = cloudHome({ api: api.url, org: { id: 'org-a', name: 'Team A' } });
+    const cwd = workdir();
+    const ask = () => cloudRetrieve({ question: QUESTION, cwd, home, env: {} });
+    assert.equal((await ask()).context, 'A workspace decision.');
+    assert.equal(api.seen[0].body.orgId, 'org-a');
+    assert.equal((await ask()).context, '');
+    assert.equal(api.seen.length, 2);
+    assert.ok(!existsSync(join(home, '.spookling', 'cloud-cache.json')));
+    assert.deepEqual(await cloudBrief({ cwd, home, env: {} }), { brief: 'Team brief.', rules: '' });
+    assert.equal(new URL(api.seen[2].url, api.url).searchParams.get('orgId'), 'org-a');
+  } finally { await api.close(); }
+});
+
 test('cloudRetrieve: the cache is per session (an answer cut by one session\'s shown ids is not another session\'s)', async () => {
   const api = await fakeApi(() => ok());
   try {
